@@ -716,6 +716,56 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
         [lines addObjectsFromArray:overlays];
     }
 
+    Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
+    if (livePreCls && contentVC.view) {
+        UIView *liveRoot = nil;
+        NSMutableArray<UIView *> *lq = [NSMutableArray arrayWithObject:contentVC.view];
+        NSUInteger lVis = 0;
+        while (lq.count > 0 && lVis < 400) {
+            UIView *lv = lq.firstObject;
+            [lq removeObjectAtIndex:0];
+            lVis++;
+            if (lv.hidden || lv.alpha <= 0.05) continue;
+            UIViewController *lvc = DLG_OwningVC(lv);
+            if (lvc && [lvc isKindOfClass:livePreCls] && lv == lvc.view) {
+                CGRect lr = [lv convertRect:lv.bounds toView:window];
+                if (lr.origin.y >= -20.0 && lr.origin.y < sh - 100.0 && lr.size.height >= 600.0) {
+                    liveRoot = lv;
+                    break;
+                }
+            }
+            [lq addObjectsFromArray:lv.subviews];
+        }
+        if (liveRoot) {
+            NSMutableArray<NSString *> *liveItems = [NSMutableArray array];
+            NSMutableArray<UIView *> *iq = [NSMutableArray arrayWithObject:liveRoot];
+            NSUInteger iVis = 0;
+            while (iq.count > 0 && iVis < 600 && liveItems.count < 10) {
+                UIView *iv = iq.firstObject;
+                [iq removeObjectAtIndex:0];
+                iVis++;
+                if (iv.hidden || iv.alpha <= 0.05) continue;
+                if (iv != liveRoot) {
+                    CGRect ir = [iv convertRect:iv.bounds toView:window];
+                    if (ir.origin.y >= sh * 0.45 && ir.size.height >= 16.0 && ir.size.height <= 200.0 && ir.size.width >= 60.0) {
+                        NSString *lblTxt = nil;
+                        if ([iv isKindOfClass:[UILabel class]]) lblTxt = ((UILabel *)iv).text;
+                        else if ([iv isKindOfClass:[UIButton class]]) lblTxt = ((UIButton *)iv).currentTitle;
+                        NSString *tTag = lblTxt.length > 0 ? [NSString stringWithFormat:@" \"%@\"", lblTxt] : @"";
+                        [liveItems addObject:[NSString stringWithFormat:@"  %@ (x=%.0f y=%.0f w=%.0f h=%.0f)%@",
+                                              NSStringFromClass([iv class]),
+                                              ir.origin.x, ir.origin.y, ir.size.width, ir.size.height, tTag]];
+                    }
+                }
+                [iq addObjectsFromArray:iv.subviews];
+            }
+            if (liveItems.count > 0) {
+                [lines addObject:@"直播控件:"];
+                [lines addObjectsFromArray:liveItems];
+            }
+        }
+    }
+
     return [lines componentsJoinedByString:@"\n"];
 }
 
