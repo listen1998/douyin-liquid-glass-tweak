@@ -17,6 +17,10 @@ static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigTBCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
+static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
+static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
+static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
+static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 
 static BOOL DLG_IsEnabled(void) {
@@ -804,6 +808,84 @@ static void hook_switchToLightModeFloat(UIView *self, SEL _cmd, float progress, 
     DLG_HandleLightModeTransition(self, (double)progress);
 }
 
+static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
+    if (!DLG_IsEnabled() || !superview) return NO;
+    CGFloat sh = superview.bounds.size.height;
+    CGFloat sw = superview.bounds.size.width;
+    if (sh < 700.0 || sw < 300.0) return NO;
+    if (fabs(frame.origin.y) > 1.0) return NO;
+    if (fabs(frame.size.width - sw) > 2.0) return NO;
+    CGFloat diff = sh - frame.size.height;
+    return (diff >= 45.0 && diff <= 105.0);
+}
+
+static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
+    CGRect target = frame;
+    if (DLG_ShouldExtendFeedFrame(target, self.superview)) {
+        target.size.height = self.superview.bounds.size.height;
+    }
+    if (gOrigFeedSetFrame) {
+        gOrigFeedSetFrame(self, _cmd, target);
+    }
+}
+
+static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (gOrigFeedTVCViewDidLayout) {
+        gOrigFeedTVCViewDidLayout(self, _cmd);
+    }
+    if (!DLG_IsEnabled() || !self.view) return;
+    Class feedCls = NSClassFromString(@"AWEFeedTableView");
+    if (!feedCls) return;
+    for (UIView *sub in self.view.subviews) {
+        if ([sub isKindOfClass:feedCls] && DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
+            CGRect f = sub.frame;
+            f.size.height = self.view.bounds.size.height;
+            sub.frame = f;
+            UITableView *tv = (UITableView *)sub;
+            if (tv.rowHeight > 0.0 && (self.view.bounds.size.height - tv.rowHeight) >= 45.0 &&
+                (self.view.bounds.size.height - tv.rowHeight) <= 105.0) {
+                tv.rowHeight = self.view.bounds.size.height;
+            }
+        }
+    }
+}
+
+static CGFloat hook_feedHeightForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    CGFloat h = gOrigFeedHeightForRow ? gOrigFeedHeightForRow(self, _cmd, tableView, indexPath) : 0.0;
+    if (!DLG_IsEnabled() || !tableView) return h;
+    Class feedCls = NSClassFromString(@"AWEFeedTableView");
+    if (feedCls && [tableView isKindOfClass:feedCls]) {
+        CGFloat th = tableView.bounds.size.height;
+        CGFloat diff = th - h;
+        if (th >= 700.0 && diff >= 45.0 && diff <= 105.0) {
+            return th;
+        }
+    }
+    return h;
+}
+
+static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (DLG_IsEnabled() && self.view && self.view.window) {
+        CGFloat winH = self.view.window.bounds.size.height;
+        CGRect vf = [self.view convertRect:self.view.bounds toView:self.view.window];
+        // 仅当交互层已延展到屏幕最底部（874pt）时，才补足 49pt 底部安全区避免按钮/文案掉进液态底栏
+        BOOL fullToBottom = (winH >= 700.0 && (vf.origin.y + vf.size.height) >= (winH - 2.0));
+        CGFloat targetBottom = fullToBottom ? 49.0 : 0.0;
+        if (fabs(self.additionalSafeAreaInsets.bottom - targetBottom) > 0.5) {
+            UIEdgeInsets cur = self.additionalSafeAreaInsets;
+            cur.bottom = targetBottom;
+            self.additionalSafeAreaInsets = cur;
+        }
+    } else if (!DLG_IsEnabled() && self.additionalSafeAreaInsets.bottom > 0.5) {
+        UIEdgeInsets cur = self.additionalSafeAreaInsets;
+        cur.bottom = 0.0;
+        self.additionalSafeAreaInsets = cur;
+    }
+    if (gOrigInteractionViewDidLayout) {
+        gOrigInteractionViewDidLayout(self, _cmd);
+    }
+}
+
 void DLG_InstallDouyinTabBarAdapter(void) {
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
@@ -837,6 +919,37 @@ void DLG_InstallDouyinTabBarAdapter(void) {
             }
         }
         if (argType) free(argType);
+    }
+
+    Class feedTableCls = NSClassFromString(@"AWEFeedTableView");
+    if (feedTableCls) {
+        IMP orig = NULL;
+        if (DLG_SwizzleInstanceMethod(feedTableCls, @selector(setFrame:), (IMP)hook_feedSetFrame, &orig)) {
+            gOrigFeedSetFrame = (void (*)(UIView *, SEL, CGRect))orig;
+        }
+    }
+
+    Class feedTVCCls = NSClassFromString(@"AWEFeedTableViewController");
+    if (feedTVCCls) {
+        IMP origLayoutTVC = NULL;
+        if (DLG_SwizzleInstanceMethod(feedTVCCls, @selector(viewDidLayoutSubviews), (IMP)hook_feedTVCViewDidLayout, &origLayoutTVC)) {
+            gOrigFeedTVCViewDidLayout = (void (*)(UIViewController *, SEL))origLayoutTVC;
+        }
+        SEL hSel = @selector(tableView:heightForRowAtIndexPath:);
+        if (class_getInstanceMethod(feedTVCCls, hSel)) {
+            IMP origH = NULL;
+            if (DLG_SwizzleInstanceMethod(feedTVCCls, hSel, (IMP)hook_feedHeightForRow, &origH)) {
+                gOrigFeedHeightForRow = (CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))origH;
+            }
+        }
+    }
+
+    Class interactionCls = NSClassFromString(@"AWEPlayInteractionViewController");
+    if (interactionCls) {
+        IMP origInt = NULL;
+        if (DLG_SwizzleInstanceMethod(interactionCls, @selector(viewDidLayoutSubviews), (IMP)hook_interactionViewDidLayout, &origInt)) {
+            gOrigInteractionViewDidLayout = (void (*)(UIViewController *, SEL))origInt;
+        }
     }
 }
 
