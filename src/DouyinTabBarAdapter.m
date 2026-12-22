@@ -26,6 +26,7 @@ static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) =
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
+static void (*gOrigLiveSetBottomOffset)(UIViewController *, SEL, double) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
@@ -1158,45 +1159,42 @@ static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
     }
 }
 
-static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat delta, NSUInteger depth) {
-    if (!view || depth > 8 || view.hidden || view.alpha <= 0.01) return;
-    if (view != root) {
-        CGRect f = [view convertRect:view.bounds toView:root];
-        CGFloat endY = f.origin.y + f.size.height;
-        BOOL isBottomAnchored = (f.origin.y >= sh * 0.55 && f.size.height < sh * 0.45 && endY >= sh - 95.0);
-        if (isBottomAnchored) {
-            if (CGAffineTransformIsIdentity(view.transform)) {
-                view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
-            }
-            return;
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        DLG_ShiftBottomSubtree(sub, root, sh, delta, depth + 1);
-    }
-}
+static char kDLGLiveOrigOffsetKey;
+static char kDLGLiveAppliedOffsetKey;
 
-static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
-    if (!view || depth > 8) return;
-    if (!CGAffineTransformIsIdentity(view.transform)) {
-        view.transform = CGAffineTransformIdentity;
-    }
-    for (UIView *sub in view.subviews) {
-        DLG_ResetTransformSubtree(sub, depth + 1);
-    }
-}
-
-static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
-    if (!vc || !vc.view) return;
-    if (!DLG_IsEnabled()) {
-        DLG_ResetTransformSubtree(vc.view, 0);
-        return;
-    }
+static double DLG_LiveBottomBarOffset(UIViewController *vc) {
+    if (!vc || !vc.view) return 83.0;
     CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
-    if (delta < 45.0 || delta > 105.0) delta = 83.0;
-    CGFloat sh = vc.view.bounds.size.height;
-    if (sh >= 700.0) {
-        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, delta, 0);
+    if (delta >= 45.0 && delta <= 105.0) return (double)delta;
+    return 83.0;
+}
+
+static void hook_liveSetBottomContainerOffset(UIViewController *self, SEL _cmd, double offset) {
+    objc_setAssociatedObject(self, &kDLGLiveOrigOffsetKey, @(offset), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    double target = offset;
+    if (DLG_IsEnabled()) {
+        double minBar = DLG_LiveBottomBarOffset(self);
+        if (target < minBar) target = minBar;
+    }
+    objc_setAssociatedObject(self, &kDLGLiveAppliedOffsetKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (gOrigLiveSetBottomOffset) {
+        gOrigLiveSetBottomOffset(self, _cmd, target);
+    }
+}
+
+static void DLG_SyncLivePreStreamBottomOffset(UIViewController *vc) {
+    if (!vc || !vc.view || !gOrigLiveSetBottomOffset) return;
+    NSNumber *origNum = objc_getAssociatedObject(vc, &kDLGLiveOrigOffsetKey);
+    NSNumber *appliedNum = objc_getAssociatedObject(vc, &kDLGLiveAppliedOffsetKey);
+    double orig = origNum ? origNum.doubleValue : 0.0;
+    double desired = orig;
+    if (DLG_IsEnabled()) {
+        double minBar = DLG_LiveBottomBarOffset(vc);
+        if (desired < minBar) desired = minBar;
+    }
+    if (!appliedNum || fabs(appliedNum.doubleValue - desired) > 0.5) {
+        objc_setAssociatedObject(vc, &kDLGLiveAppliedOffsetKey, @(desired), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gOrigLiveSetBottomOffset(vc, @selector(setBottomContainerOffset:), desired);
     }
 }
 
@@ -1204,12 +1202,7 @@ static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigLivePreStreamViewDidLayout) {
         gOrigLivePreStreamViewDidLayout(self, _cmd);
     }
-    DLG_ApplyLivePreStreamShift(self);
-    __weak UIViewController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        DLG_ApplyLivePreStreamShift(weakSelf);
-    });
+    DLG_SyncLivePreStreamBottomOffset(self);
 }
 
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
@@ -1320,6 +1313,13 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origLive = NULL;
         if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
             gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
+        }
+        SEL setOffsetSel = NSSelectorFromString(@"setBottomContainerOffset:");
+        if (class_getInstanceMethod(livePreCls, setOffsetSel)) {
+            IMP origOffset = NULL;
+            if (DLG_SwizzleInstanceMethod(livePreCls, setOffsetSel, (IMP)hook_liveSetBottomContainerOffset, &origOffset)) {
+                gOrigLiveSetBottomOffset = (void (*)(UIViewController *, SEL, double))origOffset;
+            }
         }
     }
 }
