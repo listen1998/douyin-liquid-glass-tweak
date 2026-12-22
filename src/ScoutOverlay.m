@@ -501,9 +501,11 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
             if (v != window) {
                 CGRect f = [v convertRect:v.bounds toView:window];
                 BOOL wide = (f.size.width >= sw * 0.85);
-                BOOL bottomBand = (f.origin.y >= sh - 150.0 && f.origin.y + f.size.height >= sh - 20.0 &&
-                                   f.size.height >= 20.0 && f.size.height <= 180.0);
-                if (wide && bottomBand) {
+                BOOL thinLine = (f.origin.y >= sh - 110.0 && f.origin.y <= sh - 55.0 &&
+                                 f.size.height >= 0.3 && f.size.height <= 6.0);
+                BOOL bottomBand = (f.origin.y >= sh - 160.0 && f.origin.y < sh - 5.0 &&
+                                   f.size.height >= 16.0 && f.size.height <= 180.0);
+                if (wide && (thinLine || bottomBand)) {
                     NSString *bg = DLG_DescribeColor(v.backgroundColor);
                     NSString *lbg = v.layer.backgroundColor
                         ? DLG_DescribeColor([UIColor colorWithCGColor:v.layer.backgroundColor])

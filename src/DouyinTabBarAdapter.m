@@ -16,6 +16,8 @@ static const void *kDLGFeedExtendedDeltaKey = &kDLGFeedExtendedDeltaKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigTBCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
+static void (*gOrigUpdateTabBarButtons)(UIView *, SEL, id) = NULL;
+static void (*gOrigUpdateTabBarButtonsAnim)(UIView *, SEL, id, BOOL) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
 static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
@@ -222,17 +224,22 @@ static BOOL DLG_IsPlusButton(UIView *btn) {
     return plusCls && [btn isKindOfClass:plusCls];
 }
 
-static NSString *DLG_FirstLabelText(UIView *view) {
+static NSString *DLG_FirstLabelTextImpl(UIView *view, UIView *root) {
+    if (view != root && (view.hidden || view.alpha <= 0.05)) return nil;
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *lbl = (UILabel *)view;
         if (lbl.text.length > 0) return lbl.text;
         if (lbl.attributedText.string.length > 0) return lbl.attributedText.string;
     }
     for (UIView *sub in view.subviews) {
-        NSString *t = DLG_FirstLabelText(sub);
+        NSString *t = DLG_FirstLabelTextImpl(sub, root);
         if (t.length > 0) return t;
     }
     return nil;
+}
+
+static NSString *DLG_FirstLabelText(UIView *view) {
+    return view ? DLG_FirstLabelTextImpl(view, view) : nil;
 }
 
 static UIImage *DLG_ExtractPlusImage(UIView *plusBtn) {
@@ -282,8 +289,12 @@ static NSString *DLG_ReadBadgeValue(UIView *button) {
 }
 
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
-    NSString *name = @"circle";
-    if ([title containsString:@"首页"]) {
+    NSString *name = @"house";
+    if ([title containsString:@"返回"]) {
+        name = selected ? @"arrow.uturn.backward.circle.fill" : @"arrow.uturn.backward";
+    } else if ([title containsString:@"刷新"]) {
+        name = @"arrow.clockwise";
+    } else if ([title containsString:@"首页"]) {
         name = selected ? @"house.fill" : @"house";
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
@@ -295,6 +306,14 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
         name = selected ? @"bag.fill" : @"bag";
     } else if ([title containsString:@"推荐"]) {
         name = selected ? @"play.rectangle.fill" : @"play.rectangle";
+    } else if ([title containsString:@"精选"]) {
+        name = @"sparkles";
+    } else if ([title containsString:@"同城"]) {
+        name = selected ? @"location.fill" : @"location";
+    } else if ([title containsString:@"热点"]) {
+        name = selected ? @"flame.fill" : @"flame";
+    } else if ([title containsString:@"关注"]) {
+        name = selected ? @"person.crop.circle.fill" : @"person.crop.circle";
     }
     return [UIImage systemImageNamed:name];
 }
@@ -579,8 +598,8 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     objc_setAssociatedObject(hostBar, kDLGLastNormalIdxKey, @(idx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DLG_TriggerDouyinButton(hostBar, targetBtn, buttons, idx);
 
-    static const double postTapDelays[2] = { 0.15, 0.45 };
-    DLG_ScheduleSync(hostBar, postTapDelays, 2);
+    static const double postTapDelays[3] = { 0.08, 0.25, 0.60 };
+    DLG_ScheduleSync(hostBar, postTapDelays, 3);
 }
 @end
 
@@ -848,6 +867,9 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
             f.size.height = self.view.bounds.size.height;
             sub.frame = f;
             UITableView *tv = (UITableView *)sub;
+            if (tv.separatorStyle != UITableViewCellSeparatorStyleNone) {
+                tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+            }
             if (tv.rowHeight > 0.0 && (self.view.bounds.size.height - tv.rowHeight) >= 45.0 &&
                 (self.view.bounds.size.height - tv.rowHeight) <= 105.0) {
                 tv.rowHeight = self.view.bounds.size.height;
@@ -924,6 +946,20 @@ static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
     }
 }
 
+static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
+    if (gOrigUpdateTabBarButtons) {
+        gOrigUpdateTabBarButtons(self, _cmd, buttons);
+    }
+    DLG_ApplyAdapterToBar(self);
+}
+
+static void hook_updateTabBarButtonsAnim(UIView *self, SEL _cmd, id buttons, BOOL animated) {
+    if (gOrigUpdateTabBarButtonsAnim) {
+        gOrigUpdateTabBarButtonsAnim(self, _cmd, buttons, animated);
+    }
+    DLG_ApplyAdapterToBar(self);
+}
+
 void DLG_InstallDouyinTabBarAdapter(void) {
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
@@ -931,6 +967,21 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     IMP origLayout = NULL;
     if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
+    }
+
+    SEL updSel = NSSelectorFromString(@"updateTabBarButtons:");
+    if (class_getInstanceMethod(barCls, updSel)) {
+        IMP origUpd = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, updSel, (IMP)hook_updateTabBarButtons, &origUpd)) {
+            gOrigUpdateTabBarButtons = (void (*)(UIView *, SEL, id))origUpd;
+        }
+    }
+    SEL updAnimSel = NSSelectorFromString(@"updateTabBarButtons:animated:");
+    if (class_getInstanceMethod(barCls, updAnimSel)) {
+        IMP origUpdAnim = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, updAnimSel, (IMP)hook_updateTabBarButtonsAnim, &origUpdAnim)) {
+            gOrigUpdateTabBarButtonsAnim = (void (*)(UIView *, SEL, id, BOOL))origUpdAnim;
+        }
     }
 
     Class tbcCls = NSClassFromString(@"AWENormalModeTabBarController");
