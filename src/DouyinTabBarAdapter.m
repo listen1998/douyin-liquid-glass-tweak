@@ -573,11 +573,18 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     }
 }
 
-@interface DLGNativeTabBarDelegate : NSObject <UITabBarDelegate>
+@interface DLGNativeTabBarDelegate : NSObject <UITabBarDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIView *hostBar;
 @end
 
 @implementation DLGNativeTabBarDelegate
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer;
+    (void)otherGestureRecognizer;
+    return YES;
+}
+
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
@@ -604,6 +611,57 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     DLG_ScheduleSync(hostBar, postTapDelays, 3);
 }
 
+static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
+    BOOL fired = NO;
+    for (UIGestureRecognizer *origGR in view.gestureRecognizers) {
+        BOOL isLong = [origGR isKindOfClass:[UILongPressGestureRecognizer class]];
+        @try {
+            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+            if (!targetsIvar) continue;
+            id targets = object_getIvar(origGR, targetsIvar);
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            for (id container in (NSArray *)targets) {
+                Ivar tIvar = class_getInstanceVariable([container class], "_target");
+                Ivar aIvar = class_getInstanceVariable([container class], "_action");
+                if (!tIvar || !aIvar) continue;
+                const char *aEnc = ivar_getTypeEncoding(aIvar);
+                if (!aEnc || aEnc[0] != ':') continue;
+                id target = object_getIvar(container, tIvar);
+                ptrdiff_t offset = ivar_getOffset(aIvar);
+                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
+                if (!target || !action) continue;
+                NSString *tName = NSStringFromClass([target class]);
+                NSString *aName = NSStringFromSelector(action);
+                if ([tName hasPrefix:@"BST"] ||
+                    [aName containsString:@"UITracker"] ||
+                    [tName containsString:@"Pointer"] ||
+                    [tName containsString:@"_UISelectionInteraction"] ||
+                    [tName containsString:@"_UITabBarVisualProvider"]) {
+                    continue;
+                }
+                if (!isLong && ![aName.lowercaseString containsString:@"longpress"]) {
+                    continue;
+                }
+                if (![target respondsToSelector:action]) continue;
+                NSMethodSignature *sig = [target methodSignatureForSelector:action];
+                if (!sig) continue;
+                if (sig.numberOfArguments == 2) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, action);
+                    fired = YES;
+                } else if (sig.numberOfArguments == 3) {
+                    const char *argType = [sig getArgumentTypeAtIndex:2];
+                    if (argType && argType[0] == '@') {
+                        ((void (*)(id, SEL, id))objc_msgSend)(target, action, origGR);
+                        fired = YES;
+                    }
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+    return fired;
+}
+
 - (void)handleNativeTabLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     UIView *hostBar = self.hostBar;
@@ -616,7 +674,6 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     CGPoint pt = [gr locationInView:nativeView];
     NSInteger matchedIdx = NSNotFound;
 
-    // 1. 优先用 iOS 26 原生 _UITabButton 实际帧定位长按的是第几个 Tab
     NSMutableArray<UIView *> *tabBtns = [NSMutableArray array];
     NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeView];
     while (q.count > 0 && tabBtns.count < 16) {
@@ -639,14 +696,13 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
         }];
         for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
             CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
-            if (CGRectContainsPoint(CGRectInset(bf, -4.0, -8.0), pt)) {
+            if (CGRectContainsPoint(CGRectInset(bf, -6.0, -10.0), pt)) {
                 matchedIdx = (NSInteger)i;
                 break;
             }
         }
     }
 
-    // 2. 兜底：按宽度等分
     if (matchedIdx == NSNotFound && nativeView.bounds.size.width > 1.0) {
         NSInteger est = (NSInteger)floor((pt.x / nativeView.bounds.size.width) * (CGFloat)buttons.count);
         if (est >= 0 && est < (NSInteger)buttons.count) {
@@ -656,48 +712,18 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
 
     UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
-    BOOL fired = NO;
-    for (UIGestureRecognizer *origGR in targetBtn.gestureRecognizers) {
-        if (![origGR isKindOfClass:[UILongPressGestureRecognizer class]]) continue;
-        @try {
-            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
-            if (!targetsIvar) continue;
-            id targets = object_getIvar(origGR, targetsIvar);
-            if (![targets isKindOfClass:[NSArray class]]) continue;
-            for (id container in (NSArray *)targets) {
-                Ivar tIvar = class_getInstanceVariable([container class], "_target");
-                Ivar aIvar = class_getInstanceVariable([container class], "_action");
-                if (!tIvar || !aIvar) continue;
-                const char *aEnc = ivar_getTypeEncoding(aIvar);
-                if (!aEnc || aEnc[0] != ':') continue;
-                id target = object_getIvar(container, tIvar);
-                ptrdiff_t offset = ivar_getOffset(aIvar);
-                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
-                if (!target || !action) continue;
-                NSString *tName = NSStringFromClass([target class]);
-                NSString *aName = NSStringFromSelector(action);
-                if ([tName hasPrefix:@"BST"] ||
-                    [aName containsString:@"UITracker"] ||
-                    [tName containsString:@"Pointer"] ||
-                    [tName containsString:@"_UISelectionInteraction"]) {
-                    continue;
-                }
-                if (![target respondsToSelector:action]) continue;
-                NSMethodSignature *sig = [target methodSignatureForSelector:action];
-                if (!sig) continue;
-                if (sig.numberOfArguments == 2) {
-                    ((void (*)(id, SEL))objc_msgSend)(target, action);
-                    fired = YES;
-                } else if (sig.numberOfArguments == 3) {
-                    const char *argType = [sig getArgumentTypeAtIndex:2];
-                    if (argType && argType[0] == '@') {
-                        ((void (*)(id, SEL, id))objc_msgSend)(target, action, origGR);
-                        fired = YES;
-                    }
-                }
+    BOOL fired = DLG_InvokeLongPressRecognizersInView(targetBtn);
+    if (!fired) {
+        for (UIView *sub in targetBtn.subviews) {
+            if (DLG_InvokeLongPressRecognizersInView(sub)) {
+                fired = YES;
             }
-        } @catch (NSException * __unused ex) {
         }
+    }
+    if (!fired) {
+        fired = DLG_InvokeDirectSelectorIfVoid(targetBtn, @"onLongPress")
+             || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"longPressAction")
+             || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"handleLongPress");
     }
 
     if (fired) {
@@ -777,7 +803,8 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 initWithTarget:delegate
                         action:@selector(handleNativeTabLongPress:)];
             lp.minimumPressDuration = 0.45;
-            lp.cancelsTouchesInView = YES;
+            lp.cancelsTouchesInView = NO;
+            lp.delegate = delegate;
             [nativeBar addGestureRecognizer:lp];
 
             objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1011,7 +1038,7 @@ static CGFloat DLG_AncestorExtendedFeedDelta(UIView *view) {
     if (!feedCls) return 0.0;
     UIView *cur = view.superview;
     NSUInteger steps = 0;
-    while (cur && steps < 10) {
+    while (cur && steps < 16) {
         if ([cur isKindOfClass:feedCls]) {
             NSNumber *delta = objc_getAssociatedObject(cur, kDLGFeedExtendedDeltaKey);
             return delta ? [delta doubleValue] : 0.0;
@@ -1122,11 +1149,11 @@ static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
 }
 
 static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat delta, NSUInteger depth) {
-    if (!view || depth > 3 || view.hidden || view.alpha <= 0.01) return;
+    if (!view || depth > 8 || view.hidden || view.alpha <= 0.01) return;
     if (view != root) {
         CGRect f = [view convertRect:view.bounds toView:root];
         CGFloat endY = f.origin.y + f.size.height;
-        BOOL isBottomAnchored = (f.origin.y >= sh * 0.50 && f.size.height < sh * 0.45 && endY >= sh - 30.0);
+        BOOL isBottomAnchored = (f.origin.y >= sh * 0.45 && f.size.height < sh * 0.45 && endY >= sh - 30.0);
         if (isBottomAnchored) {
             if (CGAffineTransformIsIdentity(view.transform)) {
                 view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
@@ -1140,7 +1167,7 @@ static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFlo
 }
 
 static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
-    if (!view || depth > 3) return;
+    if (!view || depth > 8) return;
     if (!CGAffineTransformIsIdentity(view.transform)) {
         view.transform = CGAffineTransformIdentity;
     }
@@ -1149,20 +1176,30 @@ static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
     }
 }
 
+static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
+    if (!vc || !vc.view) return;
+    if (!DLG_IsEnabled()) {
+        DLG_ResetTransformSubtree(vc.view, 0);
+        return;
+    }
+    CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
+    if (delta < 45.0 || delta > 105.0) delta = 83.0;
+    CGFloat sh = vc.view.bounds.size.height;
+    if (sh >= 700.0) {
+        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, delta, 0);
+    }
+}
+
 static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigLivePreStreamViewDidLayout) {
         gOrigLivePreStreamViewDidLayout(self, _cmd);
     }
-    if (!self.view) return;
-    if (!DLG_IsEnabled()) {
-        DLG_ResetTransformSubtree(self.view, 0);
-        return;
-    }
-    CGFloat delta = DLG_AncestorExtendedFeedDelta(self.view);
-    CGFloat sh = self.view.bounds.size.height;
-    if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0) {
-        DLG_ShiftBottomSubtree(self.view, self.view, sh, delta, 0);
-    }
+    DLG_ApplyLivePreStreamShift(self);
+    __weak UIViewController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        DLG_ApplyLivePreStreamShift(weakSelf);
+    });
 }
 
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
