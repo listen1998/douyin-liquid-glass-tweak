@@ -24,6 +24,7 @@ static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
 static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
 static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
+static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
@@ -601,6 +602,110 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
     static const double postTapDelays[3] = { 0.08, 0.25, 0.60 };
     DLG_ScheduleSync(hostBar, postTapDelays, 3);
 }
+
+- (void)handleNativeTabLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    UIView *hostBar = self.hostBar;
+    UIView *nativeView = gr.view;
+    if (!hostBar || !nativeView) return;
+
+    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
+    if (buttons.count == 0) return;
+
+    CGPoint pt = [gr locationInView:nativeView];
+    NSInteger matchedIdx = NSNotFound;
+
+    // 1. 优先用 iOS 26 原生 _UITabButton 实际帧定位长按的是第几个 Tab
+    NSMutableArray<UIView *> *tabBtns = [NSMutableArray array];
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeView];
+    while (q.count > 0 && tabBtns.count < 16) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        NSString *clsName = NSStringFromClass([v class]);
+        if ([clsName containsString:@"_UITabButton"]) {
+            [tabBtns addObject:v];
+            continue;
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+    if (tabBtns.count >= buttons.count) {
+        [tabBtns sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+            CGRect fa = [a convertRect:a.bounds toView:nativeView];
+            CGRect fb = [b convertRect:b.bounds toView:nativeView];
+            if (fa.origin.x < fb.origin.x) return NSOrderedAscending;
+            if (fa.origin.x > fb.origin.x) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
+            CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
+            if (CGRectContainsPoint(CGRectInset(bf, -4.0, -8.0), pt)) {
+                matchedIdx = (NSInteger)i;
+                break;
+            }
+        }
+    }
+
+    // 2. 兜底：按宽度等分
+    if (matchedIdx == NSNotFound && nativeView.bounds.size.width > 1.0) {
+        NSInteger est = (NSInteger)floor((pt.x / nativeView.bounds.size.width) * (CGFloat)buttons.count);
+        if (est >= 0 && est < (NSInteger)buttons.count) {
+            matchedIdx = est;
+        }
+    }
+    if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
+
+    UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
+    BOOL fired = NO;
+    for (UIGestureRecognizer *origGR in targetBtn.gestureRecognizers) {
+        if (![origGR isKindOfClass:[UILongPressGestureRecognizer class]]) continue;
+        @try {
+            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+            if (!targetsIvar) continue;
+            id targets = object_getIvar(origGR, targetsIvar);
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            for (id container in (NSArray *)targets) {
+                Ivar tIvar = class_getInstanceVariable([container class], "_target");
+                Ivar aIvar = class_getInstanceVariable([container class], "_action");
+                if (!tIvar || !aIvar) continue;
+                const char *aEnc = ivar_getTypeEncoding(aIvar);
+                if (!aEnc || aEnc[0] != ':') continue;
+                id target = object_getIvar(container, tIvar);
+                ptrdiff_t offset = ivar_getOffset(aIvar);
+                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
+                if (!target || !action) continue;
+                NSString *tName = NSStringFromClass([target class]);
+                NSString *aName = NSStringFromSelector(action);
+                if ([tName hasPrefix:@"BST"] ||
+                    [aName containsString:@"UITracker"] ||
+                    [tName containsString:@"Pointer"] ||
+                    [tName containsString:@"_UISelectionInteraction"]) {
+                    continue;
+                }
+                if (![target respondsToSelector:action]) continue;
+                NSMethodSignature *sig = [target methodSignatureForSelector:action];
+                if (!sig) continue;
+                if (sig.numberOfArguments == 2) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, action);
+                    fired = YES;
+                } else if (sig.numberOfArguments == 3) {
+                    const char *argType = [sig getArgumentTypeAtIndex:2];
+                    if (argType && argType[0] == '@') {
+                        ((void (*)(id, SEL, id))objc_msgSend)(target, action, origGR);
+                        fired = YES;
+                    }
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+
+    if (fired) {
+        UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [fb impactOccurred];
+        static const double postLongDelays[3] = { 0.10, 0.30, 0.70 };
+        DLG_ScheduleSync(hostBar, postLongDelays, 3);
+    }
+}
 @end
 
 static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
@@ -666,6 +771,13 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             delegate = [[DLGNativeTabBarDelegate alloc] init];
             delegate.hostBar = bar;
             nativeBar.delegate = delegate;
+
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:delegate
+                        action:@selector(handleNativeTabLongPress:)];
+            lp.minimumPressDuration = 0.45;
+            lp.cancelsTouchesInView = YES;
+            [nativeBar addGestureRecognizer:lp];
 
             objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(bar, kDLGNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -909,41 +1021,85 @@ static CGFloat DLG_AncestorExtendedFeedDelta(UIView *view) {
     return 0.0;
 }
 
-static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
-    if (self.additionalSafeAreaInsets.bottom > 0.5) {
-        UIEdgeInsets cur = self.additionalSafeAreaInsets;
+static void DLG_SoftenProgressTrackInView(UIView *root) {
+    if (!root) return;
+    Class progCls = NSClassFromString(@"AWEDPlayerProgressContainerView");
+    if (!progCls) return;
+
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
+    NSUInteger visited = 0;
+    while (q.count > 0 && visited < 120) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        visited++;
+        if ([v isKindOfClass:progCls]) {
+            for (UIView *sub in v.subviews) {
+                if (sub.bounds.size.height <= 4.0 && sub.bounds.size.width > 100.0) {
+                    CGFloat r = 0, g = 0, b = 0, a = 0;
+                    if (sub.backgroundColor && [sub.backgroundColor getRed:&r green:&g blue:&b alpha:&a]) {
+                        if (r < 0.2 && g < 0.2 && b < 0.25 && a > 0.4) {
+                            UIColor *soft = [UIColor colorWithWhite:1.0 alpha:0.16];
+                            sub.backgroundColor = soft;
+                            if (sub.layer.backgroundColor != NULL) {
+                                sub.layer.backgroundColor = soft.CGColor;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+}
+
+static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig)(UIViewController *, SEL), BOOL softenProgress) {
+    if (vc.additionalSafeAreaInsets.bottom > 0.5) {
+        UIEdgeInsets cur = vc.additionalSafeAreaInsets;
         cur.bottom = 0.0;
-        self.additionalSafeAreaInsets = cur;
+        vc.additionalSafeAreaInsets = cur;
     }
 
     BOOL adjusted = NO;
-    if (DLG_IsEnabled() && !gInInteractionLayout && self.view && self.view.superview) {
-        CGFloat delta = DLG_AncestorExtendedFeedDelta(self.view);
-        CGFloat sh = self.view.superview.bounds.size.height;
+    if (DLG_IsEnabled() && !gInInteractionLayout && vc.view && vc.view.superview) {
+        CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
+        CGFloat sh = vc.view.superview.bounds.size.height;
         if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0) {
             CGFloat targetH = sh - delta;
-            CGRect f = self.view.frame;
+            CGRect f = vc.view.frame;
             if (fabs(f.origin.y) <= 1.0 && f.size.height > targetH + 1.0) {
                 f.size.height = targetH;
-                self.view.frame = f;
+                vc.view.frame = f;
                 adjusted = YES;
             }
         }
     }
 
-    if (gOrigInteractionViewDidLayout) {
-        gOrigInteractionViewDidLayout(self, _cmd);
+    if (orig) {
+        orig(vc, _cmd);
     }
 
     if (adjusted && !gInInteractionLayout) {
         gInInteractionLayout = YES;
         @try {
-            [self.view setNeedsLayout];
-            [self.view layoutIfNeeded];
+            [vc.view setNeedsLayout];
+            [vc.view layoutIfNeeded];
         } @finally {
             gInInteractionLayout = NO;
         }
     }
+
+    if (softenProgress && DLG_IsEnabled() && vc.view.superview) {
+        DLG_SoftenProgressTrackInView(vc.view.superview);
+    }
+}
+
+static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
+    DLG_RunOverlayLayoutHook(self, _cmd, gOrigInteractionViewDidLayout, YES);
+}
+
+static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
+    DLG_RunOverlayLayoutHook(self, _cmd, gOrigLivePreStreamViewDidLayout, NO);
 }
 
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
@@ -1038,6 +1194,14 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origInt = NULL;
         if (DLG_SwizzleInstanceMethod(interactionCls, @selector(viewDidLayoutSubviews), (IMP)hook_interactionViewDidLayout, &origInt)) {
             gOrigInteractionViewDidLayout = (void (*)(UIViewController *, SEL))origInt;
+        }
+    }
+
+    Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
+    if (livePreCls) {
+        IMP origLive = NULL;
+        if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
+            gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
         }
     }
 }
