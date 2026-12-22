@@ -14,6 +14,8 @@ static const void *kDLGLastObservedVCKey  = &kDLGLastObservedVCKey;
 static const void *kDLGInitSyncDoneKey    = &kDLGInitSyncDoneKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
+static void (*gOrigSetHidden)(UIView *, SEL, BOOL) = NULL;
+static void (*gOrigSetAlpha)(UIView *, SEL, CGFloat) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
 static BOOL gInAdapterLayout = NO;
@@ -577,6 +579,21 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 }
 @end
 
+static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
+    (void)bar;
+    if (!tbc) return YES;
+    if (tbc.navigationController && tbc.navigationController.topViewController != tbc) {
+        return NO;
+    }
+    UIViewController *selVC = tbc.selectedViewController;
+    if ([selVC isKindOfClass:[UINavigationController class]]) {
+        if (((UINavigationController *)selVC).viewControllers.count > 1) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
     if (!bar || !bar.superview || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
@@ -591,10 +608,15 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
 
         UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
-        BOOL isOnRootTBC = (!tbc || !tbc.navigationController || tbc.navigationController.topViewController == tbc);
-        if (isOnRootTBC) {
-            if (bar.hidden) bar.hidden = NO;
-            if (bar.alpha < 0.99) bar.alpha = 1.0;
+        if (DLG_IsOnRootTabScreen(bar, tbc)) {
+            if (bar.hidden) {
+                if (gOrigSetHidden) gOrigSetHidden(bar, @selector(setHidden:), NO);
+                else bar.hidden = NO;
+            }
+            if (bar.alpha < 0.99) {
+                if (gOrigSetAlpha) gOrigSetAlpha(bar, @selector(setAlpha:), 1.0);
+                else bar.alpha = 1.0;
+            }
         }
 
         DLG_HideOriginalSubviews(bar);
@@ -733,6 +755,32 @@ static void hook_layoutSubviews(UIView *self, SEL _cmd) {
     DLG_ApplyAdapterToBar(self);
 }
 
+static void hook_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    BOOL target = hidden;
+    if (target && DLG_IsEnabled() && !gInAdapterLayout) {
+        UITabBarController *tbc = DLG_FindOwningTabBarController(self);
+        if (DLG_IsOnRootTabScreen(self, tbc)) {
+            target = NO;
+        }
+    }
+    if (gOrigSetHidden) {
+        gOrigSetHidden(self, _cmd, target);
+    }
+}
+
+static void hook_setAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    CGFloat target = alpha;
+    if (target < 0.01 && DLG_IsEnabled() && !gInAdapterLayout) {
+        UITabBarController *tbc = DLG_FindOwningTabBarController(self);
+        if (DLG_IsOnRootTabScreen(self, tbc)) {
+            target = 1.0;
+        }
+    }
+    if (gOrigSetAlpha) {
+        gOrigSetAlpha(self, _cmd, target);
+    }
+}
+
 static void DLG_HandleLightModeTransition(UIView *bar, double progress) {
     if (!DLG_IsEnabled() || gInAdapterLayout) return;
     gInAdapterLayout = YES;
@@ -768,6 +816,16 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     IMP origLayout = NULL;
     if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
+    }
+
+    IMP origHidden = NULL;
+    if (DLG_SwizzleInstanceMethod(barCls, @selector(setHidden:), (IMP)hook_setHidden, &origHidden)) {
+        gOrigSetHidden = (void (*)(UIView *, SEL, BOOL))origHidden;
+    }
+
+    IMP origAlpha = NULL;
+    if (DLG_SwizzleInstanceMethod(barCls, @selector(setAlpha:), (IMP)hook_setAlpha, &origAlpha)) {
+        gOrigSetAlpha = (void (*)(UIView *, SEL, CGFloat))origAlpha;
     }
 
     SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");

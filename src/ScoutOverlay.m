@@ -416,14 +416,43 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
             if ([owner isKindOfClass:[UITabBarController class]]) {
                 UITabBarController *tbc = (UITabBarController *)owner;
                 UIViewController *selVC = tbc.selectedViewController;
-                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu selectedVC=%@ navCount=%lu",
+                UIViewController *contentVC = selVC;
+                if ([selVC isKindOfClass:[UINavigationController class]]) {
+                    contentVC = ((UINavigationController *)selVC).topViewController ?: selVC;
+                }
+                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu selectedVC=%@ topVC=%@ navCount=%lu",
                                   (unsigned long)tbc.selectedIndex,
                                   (unsigned long)tbc.viewControllers.count,
                                   selVC ? NSStringFromClass([selVC class]) : @"nil",
-                                  (unsigned long)(tbc.navigationController ? tbc.navigationController.viewControllers.count : 0)]];
-                if (selVC.view) {
-                    [lines addObject:@"=== selectedVC 视图树 (depth<=2) ==="];
-                    DLG_AppendViewTree(selVC.view, window, 0, 2, 35, lines);
+                                  contentVC ? NSStringFromClass([contentVC class]) : @"nil",
+                                  (unsigned long)([selVC isKindOfClass:[UINavigationController class]] ? ((UINavigationController *)selVC).viewControllers.count : 0)]];
+                if (contentVC.view) {
+                    CGFloat sw = window.bounds.size.width;
+                    CGFloat sh = window.bounds.size.height;
+                    NSMutableArray<NSString *> *containers = [NSMutableArray array];
+                    NSMutableArray<UIView *> *cq = [NSMutableArray arrayWithObject:contentVC.view];
+                    NSUInteger cVisited = 0;
+                    while (cq.count > 0 && cVisited < 400 && containers.count < 16) {
+                        UIView *cv = cq.firstObject;
+                        [cq removeObjectAtIndex:0];
+                        cVisited++;
+                        if (cv.hidden || cv.alpha <= 0.05) continue;
+                        CGRect cf = [cv convertRect:cv.bounds toView:window];
+                        if (cf.size.width >= sw * 0.9 && cf.size.height >= 400.0) {
+                            UIViewController *cvc = DLG_OwningVC(cv);
+                            [containers addObject:[NSString stringWithFormat:@"  %@ (y=%.0f h=%.0f end=%.0f/%.0f) bg=%@ sab=%.0f vc=%@",
+                                                   NSStringFromClass([cv class]),
+                                                   cf.origin.y, cf.size.height, cf.origin.y + cf.size.height, sh,
+                                                   DLG_DescribeColor(cv.backgroundColor),
+                                                   cv.safeAreaInsets.bottom,
+                                                   cvc ? NSStringFromClass([cvc class]) : @"nil"]];
+                        }
+                        [cq addObjectsFromArray:cv.subviews];
+                    }
+                    if (containers.count > 0) {
+                        [lines addObject:@"=== 内容区全宽容器 ==="];
+                        [lines addObjectsFromArray:containers];
+                    }
                 }
             }
             @try {
