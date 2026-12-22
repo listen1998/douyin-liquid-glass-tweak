@@ -709,10 +709,16 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
     return [lines componentsJoinedByString:@"\n"];
 }
 
+static NSString * const DLGConfigHideFloatBtnKey = @"com.dlg.hideFloatBtn";
+static const NSInteger kDLGFloatingBtnTag = 2026032;
+
 @interface DLGScoutHandler : NSObject
 @property (nonatomic, strong) NSMutableArray<NSString *> *snapshots;
+@property (nonatomic, weak) UIButton *floatingBtn;
 + (instancetype)shared;
 - (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture;
+- (void)openDebugMenu;
+- (void)ensureFloatingButtonInWindow:(UIWindow *)window;
 @end
 
 @implementation DLGScoutHandler
@@ -754,6 +760,91 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
     }];
 }
 
+- (void)quickCaptureInWindow:(UIWindow *)window {
+    if (!window) return;
+    NSString *snap = DLG_BuildCompactPageSnapshot(window, self.snapshots.count + 1);
+    [self.snapshots addObject:snap];
+    NSString *combined = [self.snapshots componentsJoinedByString:@"\n\n"];
+    [UIPasteboard generalPasteboard].string = combined;
+    [self showQuickToast:[NSString stringWithFormat:@"已采集第 %lu 页并复制全部快照", (unsigned long)self.snapshots.count]
+                inWindow:window];
+}
+
+- (void)handleFloatingTap:(UIButton *)sender {
+    (void)sender;
+    [self openDebugMenu];
+}
+
+- (void)handleFloatingLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *window = gr.view.window ?: DLG_FindActiveKeyWindow();
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [fb impactOccurred];
+    [self quickCaptureInWindow:window];
+}
+
+- (void)handleFloatingPan:(UIPanGestureRecognizer *)pan {
+    UIView *btn = pan.view;
+    UIView *sup = btn.superview;
+    if (!btn || !sup) return;
+    CGPoint trans = [pan translationInView:sup];
+    CGPoint center = CGPointMake(btn.center.x + trans.x, btn.center.y + trans.y);
+    CGFloat halfW = btn.bounds.size.width * 0.5;
+    CGFloat halfH = btn.bounds.size.height * 0.5;
+    CGFloat topMin = MAX(sup.safeAreaInsets.top + halfH + 8.0, 70.0);
+    CGFloat botMax = sup.bounds.size.height - MAX(sup.safeAreaInsets.bottom, 34.0) - halfH - 70.0;
+    center.x = MAX(halfW + 8.0, MIN(sup.bounds.size.width - halfW - 8.0, center.x));
+    center.y = MAX(topMin, MIN(botMax, center.y));
+    btn.center = center;
+    [pan setTranslation:CGPointZero inView:sup];
+
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        CGFloat snapX = (center.x < sup.bounds.size.width * 0.5)
+            ? (halfW + 10.0)
+            : (sup.bounds.size.width - halfW - 10.0);
+        [UIView animateWithDuration:0.22 animations:^{
+            btn.center = CGPointMake(snapX, center.y);
+        }];
+    }
+}
+
+- (void)ensureFloatingButtonInWindow:(UIWindow *)window {
+    if (!window) return;
+    BOOL hiddenPref = [[NSUserDefaults standardUserDefaults] boolForKey:DLGConfigHideFloatBtnKey];
+    UIButton *btn = (UIButton *)[window viewWithTag:kDLGFloatingBtnTag];
+    if (hiddenPref) {
+        btn.hidden = YES;
+        return;
+    }
+    if (!btn) {
+        CGFloat sw = window.bounds.size.width;
+        btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = kDLGFloatingBtnTag;
+        btn.frame = CGRectMake(sw - 52.0, 220.0, 42.0, 42.0);
+        btn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+        btn.layer.cornerRadius = 21.0;
+        btn.layer.borderWidth = 1.0;
+        btn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+        btn.clipsToBounds = YES;
+        [btn setTitle:@"LG" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+        [btn addTarget:self action:@selector(handleFloatingTap:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleFloatingPan:)];
+        [btn addGestureRecognizer:pan];
+
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleFloatingLongPress:)];
+        lp.minimumPressDuration = 0.45;
+        [btn addGestureRecognizer:lp];
+
+        [window addSubview:btn];
+    }
+    btn.hidden = NO;
+    [window bringSubviewToFront:btn];
+    self.floatingBtn = btn;
+}
+
 - (void)presentReport:(NSString *)report title:(NSString *)title onVC:(UIViewController *)topVC {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:report
@@ -772,7 +863,10 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
 
 - (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
+    [self openDebugMenu];
+}
 
+- (void)openDebugMenu {
     UIWindow *window = DLG_FindActiveKeyWindow();
     if (!window || !window.rootViewController) return;
     UIViewController *topVC = DLG_TopViewController(window.rootViewController);
@@ -951,6 +1045,15 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
                        onVC:topVC];
     }]];
 
+    BOOL hideFloat = [defaults boolForKey:DLGConfigHideFloatBtnKey];
+    [sheet addAction:[UIAlertAction actionWithTitle:(hideFloat ? @"显示悬浮调试按钮 (LG)" : @"隐藏悬浮调试按钮 (LG)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        [defaults setBool:!hideFloat forKey:DLGConfigHideFloatBtnKey];
+        [self ensureFloatingButtonInWindow:window];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
     if (sheet.popoverPresentationController) {
@@ -968,8 +1071,8 @@ static void DLG_ShowStartupBadge(UIWindow *window) {
     CGFloat width = MIN(window.bounds.size.width - 40.0, 310.0);
     UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) * 0.5, topY, width, 34.0)];
     BOOL glassOK = DLG_IsNativeLiquidGlassAvailable();
-    badge.text = glassOK ? @"DouyinLG Scout 已加载 · 三指长按扫描"
-                         : @"DouyinLG Scout 已加载 · 无 UIGlassEffect";
+    badge.text = glassOK ? @"DouyinLG 已加载 · 点 LG 浮标或三指长按"
+                         : @"DouyinLG 已加载 · 无 UIGlassEffect";
     badge.textColor = [UIColor whiteColor];
     badge.backgroundColor = [glassOK ? [UIColor systemGreenColor] : [UIColor systemOrangeColor] colorWithAlphaComponent:0.88];
     badge.font = [UIFont boldSystemFontOfSize:12.5];
@@ -1012,6 +1115,7 @@ void DLG_InstallScoutOverlay(void) {
             objc_setAssociatedObject(window, kDLGGestureInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
 
+        [[DLGScoutHandler shared] ensureFloatingButtonInWindow:window];
         DLG_ShowStartupBadge(window);
     });
 }

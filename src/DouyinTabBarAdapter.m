@@ -24,7 +24,6 @@ static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
 static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
 static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
-static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
@@ -1079,14 +1078,8 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
         orig(vc, _cmd);
     }
 
-    if (adjusted && !gInInteractionLayout) {
-        gInInteractionLayout = YES;
-        @try {
-            [vc.view setNeedsLayout];
-            [vc.view layoutIfNeeded];
-        } @finally {
-            gInInteractionLayout = NO;
-        }
+    if (adjusted) {
+        [vc.view setNeedsLayout];
     }
 
     if (softenProgress && DLG_IsEnabled() && vc.view.superview) {
@@ -1096,10 +1089,6 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
 
 static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
     DLG_RunOverlayLayoutHook(self, _cmd, gOrigInteractionViewDidLayout, YES);
-}
-
-static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
-    DLG_RunOverlayLayoutHook(self, _cmd, gOrigLivePreStreamViewDidLayout, NO);
 }
 
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
@@ -1194,14 +1183,6 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origInt = NULL;
         if (DLG_SwizzleInstanceMethod(interactionCls, @selector(viewDidLayoutSubviews), (IMP)hook_interactionViewDidLayout, &origInt)) {
             gOrigInteractionViewDidLayout = (void (*)(UIViewController *, SEL))origInt;
-        }
-    }
-
-    Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
-    if (livePreCls) {
-        IMP origLive = NULL;
-        if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
-            gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
         }
     }
 }
