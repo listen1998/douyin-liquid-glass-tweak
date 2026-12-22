@@ -32,6 +32,7 @@ static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLiveSetBottomOffset)(UIViewController *, SEL, double) = NULL;
+static void (*gOrigMallViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
@@ -1210,6 +1211,19 @@ static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
     DLG_SyncLivePreStreamBottomOffset(self);
 }
 
+static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (gOrigMallViewDidLayout) {
+        gOrigMallViewDidLayout(self, _cmd);
+    }
+    if (!DLG_IsEnabled() || !self.view) return;
+    if (![self.view.backgroundColor isEqual:[UIColor whiteColor]]) {
+        self.view.backgroundColor = [UIColor whiteColor];
+    }
+    if (self.view.layer.backgroundColor != NULL) {
+        self.view.layer.backgroundColor = [UIColor whiteColor].CGColor;
+    }
+}
+
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
     if (gOrigUpdateTabBarButtons) {
         gOrigUpdateTabBarButtons(self, _cmd, buttons);
@@ -1375,6 +1389,14 @@ void DLG_InstallDouyinTabBarAdapter(void) {
             if (DLG_SwizzleInstanceMethod(livePreCls, setOffsetSel, (IMP)hook_liveSetBottomContainerOffset, &origOffset)) {
                 gOrigLiveSetBottomOffset = (void (*)(UIViewController *, SEL, double))origOffset;
             }
+        }
+    }
+
+    Class mallCls = NSClassFromString(@"AWEECNewBottomMallViewController");
+    if (mallCls) {
+        IMP origMall = NULL;
+        if (DLG_SwizzleInstanceMethod(mallCls, @selector(viewDidLayoutSubviews), (IMP)hook_mallViewDidLayout, &origMall)) {
+            gOrigMallViewDidLayout = (void (*)(UIViewController *, SEL))origMall;
         }
     }
 }
