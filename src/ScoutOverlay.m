@@ -619,9 +619,19 @@ static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger index
     if (normalBar) {
         NSString *btnTitles = DLG_CompactButtonTitles(normalBar);
         id prog = nil;
-        @try { prog = [normalBar valueForKey:@"awe_lightModeProgress"]; } @catch (NSException * __unused ex) {}
-        [lines addObject:[NSString stringWithFormat:@"hostBar hid=%d a=%.2f light=%@ btns=[%@]",
-                          normalBar.hidden ? 1 : 0, normalBar.alpha, prog ?: @"?", btnTitles]];
+        NSString *btn0Gest = @"";
+        @try {
+            prog = [normalBar valueForKey:@"awe_lightModeProgress"];
+            id btns = [normalBar valueForKey:@"tabBarButtons"];
+            if ([btns isKindOfClass:[NSArray class]] && [(NSArray *)btns count] > 0) {
+                UIView *b0 = [(NSArray *)btns firstObject];
+                if ([b0 isKindOfClass:[UIView class]]) {
+                    btn0Gest = DLG_DescribeGestureTargets(b0);
+                }
+            }
+        } @catch (NSException * __unused ex) {}
+        [lines addObject:[NSString stringWithFormat:@"hostBar hid=%d a=%.2f light=%@ btns=[%@]%@",
+                          normalBar.hidden ? 1 : 0, normalBar.alpha, prog ?: @"?", btnTitles, btn0Gest]];
     }
     if (nativeBar) {
         CGRect nf = [nativeBar convertRect:nativeBar.bounds toView:window];

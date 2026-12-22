@@ -1063,16 +1063,8 @@ static void DLG_SoftenProgressTrackInView(UIView *root) {
         if ([v isKindOfClass:progCls]) {
             for (UIView *sub in v.subviews) {
                 if (sub.bounds.size.height <= 4.0 && sub.bounds.size.width > 100.0) {
-                    CGFloat r = 0, g = 0, b = 0, a = 0;
-                    if (sub.backgroundColor && [sub.backgroundColor getRed:&r green:&g blue:&b alpha:&a]) {
-                        if (r < 0.2 && g < 0.2 && b < 0.25 && a > 0.4) {
-                            UIColor *soft = [UIColor colorWithWhite:1.0 alpha:0.16];
-                            sub.backgroundColor = soft;
-                            if (sub.layer.backgroundColor != NULL) {
-                                sub.layer.backgroundColor = soft.CGColor;
-                            }
-                        }
-                    }
+                    sub.backgroundColor = [UIColor clearColor];
+                    sub.layer.backgroundColor = NULL;
                 }
             }
             return;
@@ -1153,7 +1145,7 @@ static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFlo
     if (view != root) {
         CGRect f = [view convertRect:view.bounds toView:root];
         CGFloat endY = f.origin.y + f.size.height;
-        BOOL isBottomAnchored = (f.origin.y >= sh * 0.45 && f.size.height < sh * 0.45 && endY >= sh - 30.0);
+        BOOL isBottomAnchored = (f.origin.y >= sh * 0.55 && f.size.height < sh * 0.45 && endY >= sh - 95.0);
         if (isBottomAnchored) {
             if (CGAffineTransformIsIdentity(view.transform)) {
                 view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
