@@ -399,21 +399,39 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
 
     if (targetView) {
         [lines addObject:@""];
-        if ([NSStringFromClass([targetView class]) isEqualToString:@"AWENormalModeTabBar"]) {
-            UIViewController *owner = DLG_OwningVC(targetView);
+        // 无论扫描命中哪个候选，都附加 AWENormalModeTabBarController 与 AWENormalModeTabBar 的实时状态（即使 hidden=YES）
+        UIView *normalBar = nil;
+        NSMutableArray<UIView *> *nbq = [NSMutableArray arrayWithObject:window];
+        while (nbq.count > 0) {
+            UIView *cur = nbq.firstObject;
+            [nbq removeObjectAtIndex:0];
+            if ([NSStringFromClass([cur class]) isEqualToString:@"AWENormalModeTabBar"]) {
+                normalBar = cur;
+                break;
+            }
+            [nbq addObjectsFromArray:cur.subviews];
+        }
+        if (normalBar) {
+            UIViewController *owner = DLG_OwningVC(normalBar);
             if ([owner isKindOfClass:[UITabBarController class]]) {
                 UITabBarController *tbc = (UITabBarController *)owner;
                 UIViewController *selVC = tbc.selectedViewController;
-                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu selectedVC=%@",
+                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu selectedVC=%@ navCount=%lu",
                                   (unsigned long)tbc.selectedIndex,
                                   (unsigned long)tbc.viewControllers.count,
-                                  selVC ? NSStringFromClass([selVC class]) : @"nil"]];
+                                  selVC ? NSStringFromClass([selVC class]) : @"nil",
+                                  (unsigned long)(tbc.navigationController ? tbc.navigationController.viewControllers.count : 0)]];
+                if (selVC.view) {
+                    [lines addObject:@"=== selectedVC 视图树 (depth<=2) ==="];
+                    DLG_AppendViewTree(selVC.view, window, 0, 2, 35, lines);
+                }
             }
             @try {
-                id prog = [targetView valueForKey:@"awe_lightModeProgress"];
-                id del = [targetView valueForKey:@"tabBarDelegate"];
-                id btns = [targetView valueForKey:@"tabBarButtons"];
-                [lines addObject:[NSString stringWithFormat:@"lightModeProgress=%@ tabBarDelegate=%@ tabBarButtons=%lu",
+                id prog = [normalBar valueForKey:@"awe_lightModeProgress"];
+                id del = [normalBar valueForKey:@"tabBarDelegate"];
+                id btns = [normalBar valueForKey:@"tabBarButtons"];
+                [lines addObject:[NSString stringWithFormat:@"normalBar hidden=%d alpha=%.2f lightModeProgress=%@ tabBarDelegate=%@ tabBarButtons=%lu",
+                                  normalBar.hidden ? 1 : 0, normalBar.alpha,
                                   prog ?: @"nil",
                                   del ? NSStringFromClass([del class]) : @"nil",
                                   [btns isKindOfClass:[NSArray class]] ? (unsigned long)[btns count] : 0]];
@@ -421,8 +439,8 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
             }
 
             // 检查 UILayoutContainerView -> _UITabBarContainerWrapperView -> _UITabBarContainerView -> AWEFakeTabBar
-            if (targetView.superview) {
-                for (UIView *sib in targetView.superview.subviews) {
+            if (normalBar.superview) {
+                for (UIView *sib in normalBar.superview.subviews) {
                     NSString *sibCls = NSStringFromClass([sib class]);
                     if ([sibCls containsString:@"_UITabBarContainerWrapperView"]) {
                         for (UIView *c in sib.subviews) {

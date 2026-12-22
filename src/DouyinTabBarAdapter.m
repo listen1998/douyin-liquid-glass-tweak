@@ -590,12 +590,21 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             return;
         }
 
+        UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
+        BOOL isOnRootTBC = (!tbc || !tbc.navigationController || tbc.navigationController.topViewController == tbc);
+        if (isOnRootTBC) {
+            if (bar.hidden) bar.hidden = NO;
+            if (bar.alpha < 0.99) bar.alpha = 1.0;
+        }
+
         DLG_HideOriginalSubviews(bar);
 
         UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
         DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
+        BOOL createdNow = NO;
 
         if (!nativeBar) {
+            createdNow = YES;
             nativeBar = [[UITabBar alloc] initWithFrame:bar.bounds];
             nativeBar.tag = DLGNativeTabBarTag;
             nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -640,7 +649,6 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         if (buttons.count == 0) return;
 
         UIColor *badgeRed = [UIColor colorWithRed:254.0/255.0 green:44.0/255.0 blue:85.0/255.0 alpha:1.0];
-        UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
         NSInteger syncedBtnIdx = DLG_MappedButtonIndexForTBC(tbc, buttons);
 
         if (nativeBar.items.count != buttons.count) {
@@ -670,6 +678,10 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             }
             if (tbc) {
                 objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (createdNow) {
+                [nativeBar setNeedsLayout];
+                [nativeBar layoutIfNeeded];
             }
             return;
         }
