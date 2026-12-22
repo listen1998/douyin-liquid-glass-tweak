@@ -1,5 +1,6 @@
 #import "DouyinTabBarAdapter.h"
 #import "SwizzleHelper.h"
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -28,6 +29,7 @@ static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
 static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
 static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
 static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
+static void (*gOrigFeedWillDisplayCell)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
@@ -227,11 +229,6 @@ static NSArray<UIView *> *DLG_OrderedTabButtons(UIView *bar) {
     return found;
 }
 
-static BOOL DLG_IsPlusButton(UIView *btn) {
-    Class plusCls = NSClassFromString(@"AWENormalModeTabBarGeneralPlusButton");
-    return plusCls && [btn isKindOfClass:plusCls];
-}
-
 static NSString *DLG_FirstLabelTextImpl(UIView *view, UIView *root) {
     if (view != root && (view.hidden || view.alpha <= 0.05)) return nil;
     if ([view isKindOfClass:[UILabel class]]) {
@@ -250,11 +247,36 @@ static NSString *DLG_FirstLabelText(UIView *view) {
     return view ? DLG_FirstLabelTextImpl(view, view) : nil;
 }
 
+static BOOL DLG_IsPlusButton(UIView *btn) {
+    if (!btn) return NO;
+    NSString *clsName = NSStringFromClass([btn class]);
+    if (clsName.length > 0 &&
+        [clsName rangeOfString:@"Plus" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    Class plusCls = NSClassFromString(@"AWENormalModeTabBarGeneralPlusButton");
+    if (plusCls && [btn isKindOfClass:plusCls]) return YES;
+    if (DLG_FirstLabelText(btn).length == 0) {
+        SEL vcSel = NSSelectorFromString(@"viewController");
+        if ([btn respondsToSelector:vcSel]) {
+            @try {
+                id vc = ((id (*)(id, SEL))objc_msgSend)(btn, vcSel);
+                if (!vc) return YES;
+            } @catch (NSException * __unused ex) {}
+        }
+    }
+    return NO;
+}
+
 static UIImage *DLG_ExtractPlusImage(UIView *plusBtn) {
     (void)plusBtn;
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:21.0
-                                                                                      weight:UIImageSymbolWeightSemibold];
-    return [UIImage systemImageNamed:@"plus" withConfiguration:cfg];
+    static UIImage *sPlusImg = nil;
+    if (!sPlusImg) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:21.0
+                                                                                          weight:UIImageSymbolWeightSemibold];
+        sPlusImg = [UIImage systemImageNamed:@"plus" withConfiguration:cfg];
+    }
+    return sPlusImg;
 }
 
 static NSString *DLG_ReadBadgeValue(UIView *button) {
@@ -900,7 +922,15 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         for (NSUInteger i = 0; i < buttons.count && i < nativeBar.items.count; i++) {
             UIView *btn = buttons[i];
             UITabBarItem *item = nativeBar.items[i];
-            if (DLG_IsPlusButton(btn)) continue;
+            if (DLG_IsPlusButton(btn)) {
+                if (item.title.length > 0) item.title = nil;
+                UIImage *plusImg = DLG_ExtractPlusImage(btn);
+                if (item.image != plusImg) {
+                    item.image = plusImg;
+                    item.selectedImage = plusImg;
+                }
+                continue;
+            }
 
             NSString *title = DLG_FirstLabelText(btn);
             if (title.length > 0 && ![item.title isEqualToString:title]) {
@@ -1009,6 +1039,54 @@ static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
     }
 }
 
+static void DLG_ExtendFeedCellSubtree(UIView *view, CGFloat sw, CGFloat targetH, NSUInteger depth) {
+    if (!view || depth > 5) return;
+    for (UIView *sub in view.subviews) {
+        NSString *cls = NSStringFromClass([sub class]);
+        if ([cls containsString:@"Interaction"] ||
+            [cls containsString:@"Sticker"] ||
+            [cls containsString:@"Element"] ||
+            [cls containsString:@"Gradient"] ||
+            [cls containsString:@"Progress"]) {
+            continue;
+        }
+        CGRect f = sub.frame;
+        if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0) {
+            CGFloat diff = targetH - f.size.height;
+            if (diff >= 45.0 && diff <= 105.0) {
+                f.size.height = targetH;
+                sub.frame = f;
+                [sub setNeedsLayout];
+                [sub layoutIfNeeded];
+            }
+        }
+        DLG_ExtendFeedCellSubtree(sub, sw, targetH, depth + 1);
+    }
+}
+
+static void DLG_ExtendFeedCellIfNeeded(UITableViewCell *cell, CGFloat targetH) {
+    if (!cell || targetH < 700.0) return;
+    CGRect cf = cell.frame;
+    CGFloat diff = targetH - cf.size.height;
+    if (diff >= 45.0 && diff <= 105.0) {
+        cf.size.height = targetH;
+        cell.frame = cf;
+    }
+    CGRect cbf = cell.contentView.frame;
+    if (targetH - cbf.size.height >= 45.0 && targetH - cbf.size.height <= 105.0) {
+        cbf.size.height = targetH;
+        cell.contentView.frame = cbf;
+    }
+    CGFloat sw = cell.bounds.size.width;
+    if (sw >= 300.0) {
+        DLG_ExtendFeedCellSubtree(cell.contentView, sw, targetH, 0);
+    }
+    if (diff >= 45.0 && diff <= 105.0) {
+        [cell setNeedsLayout];
+        [cell layoutIfNeeded];
+    }
+}
+
 static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigFeedTVCViewDidLayout) {
         gOrigFeedTVCViewDidLayout(self, _cmd);
@@ -1017,31 +1095,49 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
     if (!feedCls) return;
     for (UIView *sub in self.view.subviews) {
-        if ([sub isKindOfClass:feedCls] && DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
+        if (![sub isKindOfClass:feedCls]) continue;
+        if (DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
             CGRect f = sub.frame;
             CGFloat diff = self.view.bounds.size.height - f.size.height;
             objc_setAssociatedObject(sub, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             f.size.height = self.view.bounds.size.height;
             sub.frame = f;
-            UITableView *tv = (UITableView *)sub;
-            if (tv.separatorStyle != UITableViewCellSeparatorStyleNone) {
-                tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+        }
+        UITableView *tv = (UITableView *)sub;
+        CGFloat th = tv.bounds.size.height;
+        if (th < 700.0) continue;
+        if (tv.separatorStyle != UITableViewCellSeparatorStyleNone) {
+            tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+        }
+        if (tv.rowHeight > 0.0 && (th - tv.rowHeight) >= 45.0 && (th - tv.rowHeight) <= 105.0) {
+            tv.rowHeight = th;
+        }
+        for (UITableViewCell *cell in tv.visibleCells) {
+            DLG_ExtendFeedCellIfNeeded(cell, th);
+        }
+    }
+}
+
+static void hook_feedWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell, NSIndexPath *indexPath) {
+    if (DLG_IsEnabled() && tableView && cell) {
+        Class feedCls = NSClassFromString(@"AWEFeedTableView");
+        if (feedCls && [tableView isKindOfClass:feedCls]) {
+            if (tableView.separatorStyle != UITableViewCellSeparatorStyleNone) {
+                tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
             }
-            if (tv.rowHeight > 0.0 && (self.view.bounds.size.height - tv.rowHeight) >= 45.0 &&
-                (self.view.bounds.size.height - tv.rowHeight) <= 105.0) {
-                tv.rowHeight = self.view.bounds.size.height;
+            CGFloat th = tableView.bounds.size.height;
+            if (th >= 700.0) {
+                DLG_ExtendFeedCellIfNeeded(cell, th);
             }
-            for (UITableViewCell *cell in tv.visibleCells) {
-                CGRect cf = cell.frame;
-                if (fabs(cf.size.height - tv.bounds.size.height) > 0.5 &&
-                    (tv.bounds.size.height - cf.size.height) >= 45.0 &&
-                    (tv.bounds.size.height - cf.size.height) <= 105.0) {
-                    cf.size.height = tv.bounds.size.height;
-                    cell.frame = cf;
-                    [cell setNeedsLayout];
-                    [cell layoutIfNeeded];
-                }
-            }
+        }
+    }
+    if (gOrigFeedWillDisplayCell) {
+        gOrigFeedWillDisplayCell(self, _cmd, tableView, cell, indexPath);
+    }
+    if (DLG_IsEnabled() && tableView && cell) {
+        Class feedCls = NSClassFromString(@"AWEFeedTableView");
+        if (feedCls && [tableView isKindOfClass:feedCls] && tableView.bounds.size.height >= 700.0) {
+            DLG_ExtendFeedCellIfNeeded(cell, tableView.bounds.size.height);
         }
     }
 }
@@ -1089,15 +1185,19 @@ static void DLG_SoftenProgressTrackInView(UIView *root) {
         [q removeObjectAtIndex:0];
         visited++;
         if ([v isKindOfClass:progCls]) {
+            v.layer.shadowOpacity = 0.0f;
+            v.layer.borderWidth = 0.0f;
             NSMutableArray<UIView *> *pq = [NSMutableArray arrayWithArray:v.subviews];
             NSUInteger pVisited = 0;
             while (pq.count > 0 && pVisited < 40) {
                 UIView *sub = pq.firstObject;
                 [pq removeObjectAtIndex:0];
                 pVisited++;
-                if (sub.bounds.size.height <= 4.0 && sub.bounds.size.width > 100.0) {
+                if (sub.bounds.size.height <= 6.0 && sub.bounds.size.width > 100.0) {
                     sub.backgroundColor = [UIColor clearColor];
                     sub.layer.backgroundColor = NULL;
+                    sub.layer.shadowOpacity = 0.0f;
+                    sub.layer.borderWidth = 0.0f;
                 }
                 [pq addObjectsFromArray:sub.subviews];
             }
@@ -1174,12 +1274,85 @@ static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
     }
 }
 
-static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat delta, NSUInteger depth) {
-    if (!view || depth > 8 || view.hidden || view.alpha <= 0.01) return;
+static const NSInteger DLGLiveBottomGradientTag = 2026045;
+
+@interface DLGLiveBottomGradientView : UIView
+@end
+
+@implementation DLGLiveBottomGradientView
++ (Class)layerClass {
+    return [CAGradientLayer class];
+}
+@end
+
+static void DLG_EnsureLiveBottomGradientOverlay(UIView *root, CGFloat sh, CGFloat sw, BOOL visible) {
+    if (!root) return;
+    DLGLiveBottomGradientView *grad = (DLGLiveBottomGradientView *)[root viewWithTag:DLGLiveBottomGradientTag];
+    if (!visible) {
+        if (grad && !grad.hidden) grad.hidden = YES;
+        return;
+    }
+    CGFloat gh = 165.0;
+    CGRect target = CGRectMake(0.0, MAX(0.0, sh - gh), sw, gh);
+    if (!grad) {
+        grad = [[DLGLiveBottomGradientView alloc] initWithFrame:target];
+        grad.tag = DLGLiveBottomGradientTag;
+        grad.userInteractionEnabled = NO;
+        grad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        CAGradientLayer *gl = (CAGradientLayer *)grad.layer;
+        gl.colors = @[
+            (id)[UIColor clearColor].CGColor,
+            (id)[[UIColor blackColor] colorWithAlphaComponent:0.24].CGColor,
+            (id)[[UIColor blackColor] colorWithAlphaComponent:0.50].CGColor
+        ];
+        gl.locations = @[@0.0, @0.45, @1.0];
+        gl.startPoint = CGPointMake(0.5, 0.0);
+        gl.endPoint = CGPointMake(0.5, 1.0);
+        NSUInteger insertIdx = 0;
+        for (NSUInteger i = 0; i < root.subviews.count; i++) {
+            UIView *sub = root.subviews[i];
+            NSString *cls = NSStringFromClass([sub class]);
+            if ([cls containsString:@"StreamView"] || [cls containsString:@"Player"]) {
+                insertIdx = i + 1;
+            }
+        }
+        [root insertSubview:grad atIndex:MIN(insertIdx, root.subviews.count)];
+    } else if (!CGRectEqualToRect(grad.frame, target)) {
+        grad.frame = target;
+    }
+    if (grad.hidden) grad.hidden = NO;
+}
+
+static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat sw, CGFloat delta, NSUInteger depth, BOOL *foundFullBottomGradient) {
+    if (!view || depth > 14 || view.hidden || view.alpha <= 0.01) return;
+    if (view.tag == DLGLiveBottomGradientTag) return;
+
     if (view != root) {
+        NSString *cls = NSStringFromClass([view class]);
         CGRect f = [view convertRect:view.bounds toView:root];
         CGFloat endY = f.origin.y + f.size.height;
-        BOOL isBottomAnchored = (f.origin.y >= sh * 0.55 && f.size.height < sh * 0.45 && endY >= sh - 95.0);
+
+        BOOL isGradientLike = ([cls rangeOfString:@"Gradient" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                              [view.layer isKindOfClass:[CAGradientLayer class]];
+        if (isGradientLike && f.size.width >= sw * 0.85 && f.origin.y >= sh * 0.45 && f.size.height < sh * 0.55) {
+            if (!CGAffineTransformIsIdentity(view.transform)) {
+                view.transform = CGAffineTransformIdentity;
+            }
+            if (endY >= sh - delta - 24.0 && endY < sh - 2.0 && view.superview) {
+                CGRect vf = view.frame;
+                vf.size.height += (sh - endY);
+                view.frame = vf;
+                [view setNeedsLayout];
+                endY = sh;
+            }
+            if (endY >= sh - 4.0 && foundFullBottomGradient) {
+                *foundFullBottomGradient = YES;
+            }
+            return;
+        }
+
+        BOOL isBottomAnchored = (!isGradientLike || f.size.width < sw * 0.85) &&
+                                (f.origin.y >= sh * 0.55 && f.size.height < sh * 0.42 && endY >= sh - 240.0);
         if (isBottomAnchored) {
             if (CGAffineTransformIsIdentity(view.transform)) {
                 view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
@@ -1188,12 +1361,16 @@ static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFlo
         }
     }
     for (UIView *sub in view.subviews) {
-        DLG_ShiftBottomSubtree(sub, root, sh, delta, depth + 1);
+        DLG_ShiftBottomSubtree(sub, root, sh, sw, delta, depth + 1, foundFullBottomGradient);
     }
 }
 
 static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
-    if (!view || depth > 8) return;
+    if (!view || depth > 14) return;
+    if (view.tag == DLGLiveBottomGradientTag) {
+        view.hidden = YES;
+        return;
+    }
     if (!CGAffineTransformIsIdentity(view.transform)) {
         view.transform = CGAffineTransformIdentity;
     }
@@ -1211,8 +1388,11 @@ static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
     CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
     if (delta < 45.0 || delta > 105.0) delta = 83.0;
     CGFloat sh = vc.view.bounds.size.height;
-    if (sh >= 700.0) {
-        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, delta, 0);
+    CGFloat sw = vc.view.bounds.size.width;
+    if (sh >= 700.0 && sw >= 300.0) {
+        BOOL foundGrad = NO;
+        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, sw, delta, 0, &foundGrad);
+        DLG_EnsureLiveBottomGradientOverlay(vc.view, sh, sw, !foundGrad);
     }
 }
 
@@ -1394,6 +1574,13 @@ void DLG_InstallDouyinTabBarAdapter(void) {
             IMP origH = NULL;
             if (DLG_SwizzleInstanceMethod(feedTVCCls, hSel, (IMP)hook_feedHeightForRow, &origH)) {
                 gOrigFeedHeightForRow = (CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))origH;
+            }
+        }
+        SEL wdSel = @selector(tableView:willDisplayCell:forRowAtIndexPath:);
+        if (class_getInstanceMethod(feedTVCCls, wdSel)) {
+            IMP origWD = NULL;
+            if (DLG_SwizzleInstanceMethod(feedTVCCls, wdSel, (IMP)hook_feedWillDisplayCell, &origWD)) {
+                gOrigFeedWillDisplayCell = (void (*)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *))origWD;
             }
         }
     }
