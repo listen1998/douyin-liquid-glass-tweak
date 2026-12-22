@@ -547,7 +547,170 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
     return [lines componentsJoinedByString:@"\n"];
 }
 
+static NSString *DLG_CompactButtonTitles(UIView *normalBar) {
+    if (!normalBar) return @"";
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    @try {
+        id btns = [normalBar valueForKey:@"tabBarButtons"];
+        if ([btns isKindOfClass:[NSArray class]]) {
+            for (UIView *b in (NSArray *)btns) {
+                if (![b isKindOfClass:[UIView class]]) continue;
+                NSString *found = nil;
+                NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:b];
+                while (q.count > 0 && !found) {
+                    UIView *cur = q.firstObject;
+                    [q removeObjectAtIndex:0];
+                    if (cur != b && (cur.hidden || cur.alpha <= 0.05)) continue;
+                    if ([cur isKindOfClass:[UILabel class]]) {
+                        NSString *t = ((UILabel *)cur).text;
+                        if (t.length > 0) { found = t; break; }
+                    }
+                    [q addObjectsFromArray:cur.subviews];
+                }
+                [titles addObject:(found ?: (NSStringFromClass([b class]).length > 0 && [NSStringFromClass([b class]) containsString:@"Plus"] ? @"+" : @"?"))];
+            }
+        }
+    } @catch (NSException * __unused ex) {
+    }
+    return titles.count > 0 ? [titles componentsJoinedByString:@","] : @"";
+}
+
+static NSString *DLG_BuildCompactPageSnapshot(UIWindow *window, NSUInteger indexNumber) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    CGFloat sw = window.bounds.size.width;
+    CGFloat sh = window.bounds.size.height;
+
+    UIView *normalBar = nil;
+    UIView *nativeBar = nil;
+    NSMutableArray<UIView *> *nbq = [NSMutableArray arrayWithObject:window];
+    while (nbq.count > 0) {
+        UIView *cur = nbq.firstObject;
+        [nbq removeObjectAtIndex:0];
+        if (!normalBar && [NSStringFromClass([cur class]) isEqualToString:@"AWENormalModeTabBar"]) {
+            normalBar = cur;
+        }
+        if (!nativeBar && cur.tag == DLGNativeTabBarTag) {
+            nativeBar = cur;
+        }
+        if (normalBar && nativeBar) break;
+        [nbq addObjectsFromArray:cur.subviews];
+    }
+
+    NSInteger tabIdx = -1;
+    NSString *topVCName = @"nil";
+    UIViewController *contentVC = nil;
+    if (normalBar) {
+        UIViewController *owner = DLG_OwningVC(normalBar);
+        if ([owner isKindOfClass:[UITabBarController class]]) {
+            UITabBarController *tbc = (UITabBarController *)owner;
+            tabIdx = (NSInteger)tbc.selectedIndex;
+            UIViewController *selVC = tbc.selectedViewController;
+            contentVC = selVC;
+            if ([selVC isKindOfClass:[UINavigationController class]]) {
+                contentVC = ((UINavigationController *)selVC).topViewController ?: selVC;
+            }
+            topVCName = contentVC ? NSStringFromClass([contentVC class]) : @"nil";
+        }
+    }
+
+    [lines addObject:[NSString stringWithFormat:@"=== [页#%lu] tab=%ld topVC=%@ ===",
+                      (unsigned long)indexNumber, (long)tabIdx, topVCName]];
+
+    if (normalBar) {
+        NSString *btnTitles = DLG_CompactButtonTitles(normalBar);
+        id prog = nil;
+        @try { prog = [normalBar valueForKey:@"awe_lightModeProgress"]; } @catch (NSException * __unused ex) {}
+        [lines addObject:[NSString stringWithFormat:@"hostBar hid=%d a=%.2f light=%@ btns=[%@]",
+                          normalBar.hidden ? 1 : 0, normalBar.alpha, prog ?: @"?", btnTitles]];
+    }
+    if (nativeBar) {
+        CGRect nf = [nativeBar convertRect:nativeBar.bounds toView:window];
+        [lines addObject:[NSString stringWithFormat:@"nativeBar hid=%d a=%.2f y=%.0f h=%.0f",
+                          nativeBar.hidden ? 1 : 0, nativeBar.alpha, nf.origin.y, nf.size.height]];
+    } else {
+        [lines addObject:@"nativeBar=nil"];
+    }
+
+    // 1. 仅记录未铺满底部或带非透明背景的内容容器
+    if (contentVC.view) {
+        NSMutableArray<NSString *> *containers = [NSMutableArray array];
+        NSMutableArray<UIView *> *cq = [NSMutableArray arrayWithObject:contentVC.view];
+        NSUInteger cVisited = 0;
+        while (cq.count > 0 && cVisited < 400 && containers.count < 10) {
+            UIView *cv = cq.firstObject;
+            [cq removeObjectAtIndex:0];
+            cVisited++;
+            if (cv.hidden || cv.alpha <= 0.05) continue;
+            CGRect cf = [cv convertRect:cv.bounds toView:window];
+            if (cf.size.width >= sw * 0.9 && cf.size.height >= 400.0) {
+                NSString *bg = DLG_DescribeColor(cv.backgroundColor);
+                CGFloat endY = cf.origin.y + cf.size.height;
+                BOOL notFull = (endY < sh - 2.0);
+                BOOL hasBg = (![bg isEqualToString:@"nil"] && ![bg isEqualToString:@"clear"]);
+                if (notFull || hasBg) {
+                    UIViewController *cvc = DLG_OwningVC(cv);
+                    [containers addObject:[NSString stringWithFormat:@"  %@ (y=%.0f h=%.0f end=%.0f) bg=%@ sab=%.0f vc=%@",
+                                           NSStringFromClass([cv class]), cf.origin.y, cf.size.height, endY,
+                                           bg, cv.safeAreaInsets.bottom,
+                                           cvc ? NSStringFromClass([cvc class]) : @"nil"]];
+                }
+            }
+            [cq addObjectsFromArray:cv.subviews];
+        }
+        if (containers.count > 0) {
+            [lines addObject:@"容器(未铺底/有底色):"];
+            [lines addObjectsFromArray:containers];
+        }
+    }
+
+    // 2. 仅记录可见的底部全宽叠层与细线（自动忽略无色 _UITabBarContainerWrapperView）
+    NSMutableArray<NSString *> *overlays = [NSMutableArray array];
+    NSMutableArray<UIView *> *oq = [NSMutableArray arrayWithObject:window];
+    NSUInteger visited = 0;
+    while (oq.count > 0 && visited < 2000 && overlays.count < 14) {
+        UIView *v = oq.firstObject;
+        [oq removeObjectAtIndex:0];
+        visited++;
+        if (v.hidden || v.alpha <= 0.05 || v.tag == DLGNativeTabBarTag) continue;
+        if (v != window) {
+            CGRect f = [v convertRect:v.bounds toView:window];
+            BOOL wide = (f.size.width >= sw * 0.85);
+            BOOL thinLine = (f.origin.y >= sh - 110.0 && f.origin.y <= sh - 55.0 &&
+                             f.size.height >= 0.3 && f.size.height <= 6.0);
+            BOOL bottomBand = (f.origin.y >= sh - 160.0 && f.origin.y < sh - 5.0 &&
+                               f.size.height >= 16.0 && f.size.height <= 180.0);
+            if (wide && (thinLine || bottomBand)) {
+                NSString *cls = NSStringFromClass([v class]);
+                NSString *bg = DLG_DescribeColor(v.backgroundColor);
+                if ([cls containsString:@"_UITabBarContainerWrapperView"] && [bg isEqualToString:@"nil"]) {
+                    [oq addObjectsFromArray:v.subviews];
+                    continue;
+                }
+                NSString *lbg = v.layer.backgroundColor
+                    ? DLG_DescribeColor([UIColor colorWithCGColor:v.layer.backgroundColor])
+                    : @"nil";
+                NSString *extra = [v isKindOfClass:[UIVisualEffectView class]] ? @"[Blur]" :
+                                  ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image ? @"[Img]" : @"");
+                NSString *layerTag = [lbg isEqualToString:@"nil"] ? @"" : [NSString stringWithFormat:@" lbg=%@", lbg];
+                UIViewController *ovc = DLG_OwningVC(v);
+                [overlays addObject:[NSString stringWithFormat:@"  %@%@ (y=%.0f h=%.0f) bg=%@%@ sup=%@ vc=%@",
+                                     cls, extra, f.origin.y, f.size.height, bg, layerTag,
+                                     v.superview ? NSStringFromClass([v.superview class]) : @"nil",
+                                     ovc ? NSStringFromClass([ovc class]) : @"nil"]];
+            }
+        }
+        [oq addObjectsFromArray:v.subviews];
+    }
+    if (overlays.count > 0) {
+        [lines addObject:@"底部叠层/细线:"];
+        [lines addObjectsFromArray:overlays];
+    }
+
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 @interface DLGScoutHandler : NSObject
+@property (nonatomic, strong) NSMutableArray<NSString *> *snapshots;
 + (instancetype)shared;
 - (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture;
 @end
@@ -559,8 +722,36 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         instance = [[DLGScoutHandler alloc] init];
+        instance.snapshots = [NSMutableArray array];
     });
     return instance;
+}
+
+- (void)showQuickToast:(NSString *)text inWindow:(UIWindow *)window {
+    if (!window) return;
+    CGFloat topY = MAX(window.safeAreaInsets.top + 8.0, 56.0);
+    CGFloat width = MIN(window.bounds.size.width - 40.0, 320.0);
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) * 0.5, topY, width, 34.0)];
+    toast.text = text;
+    toast.textColor = [UIColor whiteColor];
+    toast.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.90];
+    toast.font = [UIFont boldSystemFontOfSize:12.5];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.layer.cornerRadius = 17.0;
+    toast.clipsToBounds = YES;
+    toast.alpha = 0.0;
+    [window addSubview:toast];
+    [UIView animateWithDuration:0.2 animations:^{
+        toast.alpha = 1.0;
+    } completion:^(BOOL __unused finished) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{
+                toast.alpha = 0.0;
+            } completion:^(BOOL __unused done) {
+                [toast removeFromSuperview];
+            }];
+        });
+    }];
 }
 
 - (void)presentReport:(NSString *)report title:(NSString *)title onVC:(UIViewController *)topVC {
@@ -592,9 +783,51 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
     NSString *themeLabel = (themeMode == 1) ? @"强制深色" : ((themeMode == 2) ? @"强制浅色" : @"自动跟随宿主");
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"DouyinLG 调试面板"
-                                                                   message:[NSString stringWithFormat:@"液态玻璃底栏: %@ | 明暗: %@",
-                                                                            enabled ? @"开启" : @"关闭", themeLabel]
+                                                                   message:[NSString stringWithFormat:@"液态玻璃底栏: %@ | 明暗: %@ | 已存快照: %lu 页",
+                                                                            enabled ? @"开启" : @"关闭",
+                                                                            themeLabel,
+                                                                            (unsigned long)self.snapshots.count]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"📸 采集当前页精简快照 (已存 %lu 页)", (unsigned long)self.snapshots.count]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        NSString *snap = DLG_BuildCompactPageSnapshot(window, self.snapshots.count + 1);
+        [self.snapshots addObject:snap];
+        NSString *combined = [self.snapshots componentsJoinedByString:@"\n\n"];
+        [UIPasteboard generalPasteboard].string = combined;
+        [self showQuickToast:[NSString stringWithFormat:@"已采集第 %lu 页并复制全部快照", (unsigned long)self.snapshots.count]
+                    inWindow:window];
+    }]];
+
+    if (self.snapshots.count > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"📋 查看 / 清空多页快照 (%lu 页)", (unsigned long)self.snapshots.count]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction * _Nonnull a) {
+            (void)a;
+            NSString *combined = [self.snapshots componentsJoinedByString:@"\n\n"];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"多页精简快照"
+                                                                           message:combined
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"复制全部"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull act) {
+                (void)act;
+                [UIPasteboard generalPasteboard].string = combined;
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"清空重采"
+                                                      style:UIAlertActionStyleDestructive
+                                                    handler:^(UIAlertAction * _Nonnull act) {
+                (void)act;
+                [self.snapshots removeAllObjects];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:nil]];
+            [topVC presentViewController:alert animated:YES completion:nil];
+        }]];
+    }
 
     [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭液态玻璃底栏 (恢复原版)" : @"开启液态玻璃底栏")
                                               style:UIAlertActionStyleDefault
@@ -613,12 +846,12 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
         DLG_RefreshAllDouyinTabBars();
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"一键扫描底栏并生成完整报告"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"生成单页完整报告 (含视图树)"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull a) {
         (void)a;
         NSString *report = DLG_BuildOneShotReport(window, nil);
-        [self presentReport:report title:@"抖音底栏侦察报告" onVC:topVC];
+        [self presentReport:report title:@"抖音底栏完整侦察报告" onVC:topVC];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"选择候选底栏深入导出…"
