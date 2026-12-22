@@ -1,5 +1,6 @@
 #import "ScoutOverlay.h"
 #import "DouyinTabBarAdapter.h"
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -402,9 +403,11 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
             UIViewController *owner = DLG_OwningVC(targetView);
             if ([owner isKindOfClass:[UITabBarController class]]) {
                 UITabBarController *tbc = (UITabBarController *)owner;
-                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu",
+                UIViewController *selVC = tbc.selectedViewController;
+                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu selectedVC=%@",
                                   (unsigned long)tbc.selectedIndex,
-                                  (unsigned long)tbc.viewControllers.count]];
+                                  (unsigned long)tbc.viewControllers.count,
+                                  selVC ? NSStringFromClass([selVC class]) : @"nil"]];
             }
             @try {
                 id prog = [targetView valueForKey:@"awe_lightModeProgress"];
@@ -416,15 +419,34 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
                                   [btns isKindOfClass:[NSArray class]] ? (unsigned long)[btns count] : 0]];
             } @catch (NSException * __unused ex) {
             }
+
+            // 检查 UILayoutContainerView -> _UITabBarContainerWrapperView -> _UITabBarContainerView -> AWEFakeTabBar
+            if (targetView.superview) {
+                for (UIView *sib in targetView.superview.subviews) {
+                    NSString *sibCls = NSStringFromClass([sib class]);
+                    if ([sibCls containsString:@"_UITabBarContainerWrapperView"]) {
+                        for (UIView *c in sib.subviews) {
+                            if ([NSStringFromClass([c class]) containsString:@"_UITabBarContainerView"]) {
+                                for (UIView *grand in c.subviews) {
+                                    if ([NSStringFromClass([grand class]) isEqualToString:@"AWEFakeTabBar"]) {
+                                        [lines addObject:@"\n=== AWEFakeTabBar 视图树 ==="];
+                                        DLG_AppendViewTree(grand, window, 0, 3, 40, lines);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 列出所有可见的底部全宽叠层（快速定位首页/朋友下残留的背景条）
+        // 列出所有可见的底部全宽叠层（含 layer.backgroundColor 与 CAGradientLayer，快速定位首页/朋友下残留的背景条）
         CGFloat sw = window.bounds.size.width;
         CGFloat sh = window.bounds.size.height;
         NSMutableArray<NSString *> *overlays = [NSMutableArray array];
         NSMutableArray<UIView *> *oq = [NSMutableArray arrayWithObject:window];
         NSUInteger visited = 0;
-        while (oq.count > 0 && visited < 1800 && overlays.count < 20) {
+        while (oq.count > 0 && visited < 2200 && overlays.count < 28) {
             UIView *v = oq.firstObject;
             [oq removeObjectAtIndex:0];
             visited++;
@@ -432,13 +454,28 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
             if (v != window) {
                 CGRect f = [v convertRect:v.bounds toView:window];
                 BOOL wide = (f.size.width >= sw * 0.85);
-                BOOL bottomBand = (f.origin.y >= sh - 135.0 && f.size.height >= 24.0 && f.size.height <= 140.0);
+                BOOL bottomBand = (f.origin.y >= sh - 150.0 && f.origin.y + f.size.height >= sh - 20.0 &&
+                                   f.size.height >= 20.0 && f.size.height <= 180.0);
                 if (wide && bottomBand) {
                     NSString *bg = DLG_DescribeColor(v.backgroundColor);
+                    NSString *lbg = v.layer.backgroundColor
+                        ? DLG_DescribeColor([UIColor colorWithCGColor:v.layer.backgroundColor])
+                        : @"nil";
+                    BOOL hasGrad = [v.layer isKindOfClass:[CAGradientLayer class]];
+                    if (!hasGrad) {
+                        for (CALayer *sl in v.layer.sublayers) {
+                            if ([sl isKindOfClass:[CAGradientLayer class]] && !sl.hidden && sl.opacity > 0.05f) {
+                                hasGrad = YES;
+                                break;
+                            }
+                        }
+                    }
                     NSString *extra = [v isKindOfClass:[UIVisualEffectView class]] ? @" [Blur]" :
                                       ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image ? @" [Img]" : @"");
-                    [overlays addObject:[NSString stringWithFormat:@"  %@%@ (y=%.0f h=%.0f) bg=%@ opq=%d a=%.2f sup=%@",
-                                         NSStringFromClass([v class]), extra, f.origin.y, f.size.height, bg,
+                    NSString *gradTag = hasGrad ? @" [Grad]" : @"";
+                    NSString *layerTag = [lbg isEqualToString:@"nil"] ? @"" : [NSString stringWithFormat:@" lbg=%@", lbg];
+                    [overlays addObject:[NSString stringWithFormat:@"  %@%@%@ (y=%.0f h=%.0f) bg=%@%@ opq=%d a=%.2f sup=%@",
+                                         NSStringFromClass([v class]), extra, gradTag, f.origin.y, f.size.height, bg, layerTag,
                                          v.opaque ? 1 : 0, v.alpha,
                                          v.superview ? NSStringFromClass([v.superview class]) : @"nil"]];
                 }

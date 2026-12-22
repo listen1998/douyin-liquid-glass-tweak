@@ -112,18 +112,43 @@ static void DLG_ForceHideBackdropView(UIView *hostBar, UIView *target) {
     if (target.userInteractionEnabled) target.userInteractionEnabled = NO;
 }
 
+static void DLG_HideFakeTabBarTree(UIView *hostBar, UIView *fakeBar) {
+    DLG_ForceHideBackdropView(hostBar, fakeBar);
+    for (UIView *sub in fakeBar.subviews) {
+        DLG_ForceHideBackdropView(hostBar, sub);
+    }
+}
+
 static void DLG_NeutralizeExternalBackdrops(UIView *bar) {
     UIView *parent = bar.superview;
     if (!parent) return;
 
     Class fakeCls = NSClassFromString(@"AWEFakeTabBar");
-    if (!fakeCls) return;
 
-    // 仅检查直接同级视图里的 AWEFakeTabBar，避免在 layoutSubviews 中遍历整棵视图树或修改系统内部包装容器
+    // 固定 2 层路径查找 AWEFakeTabBar：
+    //   UILayoutContainerView -> UIKit._UITabBarContainerWrapperView -> UIKit._UITabBarContainerView -> AWEFakeTabBar
+    // 不做全树 BFS，也不修改系统包装容器本身。
     for (UIView *sib in parent.subviews) {
         if (sib == bar || sib.tag == DLGNativeTabBarTag) continue;
-        if ([sib isKindOfClass:fakeCls]) {
-            DLG_ForceHideBackdropView(bar, sib);
+        NSString *sibCls = NSStringFromClass([sib class]);
+        if ((fakeCls && [sib isKindOfClass:fakeCls]) || [sibCls isEqualToString:@"AWEFakeTabBar"]) {
+            DLG_HideFakeTabBarTree(bar, sib);
+            continue;
+        }
+        if ([sibCls containsString:@"_UITabBarContainerWrapperView"]) {
+            for (UIView *c in sib.subviews) {
+                if (c == bar || c.tag == DLGNativeTabBarTag) continue;
+                NSString *cCls = NSStringFromClass([c class]);
+                if ([cCls containsString:@"_UITabBarContainerView"]) {
+                    for (UIView *grand in c.subviews) {
+                        if (grand == bar || grand.tag == DLGNativeTabBarTag) continue;
+                        NSString *gCls = NSStringFromClass([grand class]);
+                        if ((fakeCls && [grand isKindOfClass:fakeCls]) || [gCls isEqualToString:@"AWEFakeTabBar"]) {
+                            DLG_HideFakeTabBarTree(bar, grand);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -335,9 +360,23 @@ static BOOL DLG_InvokeControlEventIfPresent(UIControl *ctrl, UIControlEvents eve
     return fired;
 }
 
-static void DLG_InvokeNonAnalyticsGestures(UIView *btn) {
+static BOOL DLG_InvokeDirectSelectorIfVoid(id target, NSString *selName) {
+    if (!target || selName.length == 0) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    if (!sel || ![target respondsToSelector:sel]) return NO;
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig || sig.numberOfArguments != 2) return NO;
+        ((void (*)(id, SEL))objc_msgSend)(target, sel);
+        return YES;
+    } @catch (NSException * __unused ex) {
+        return NO;
+    }
+}
+
+static BOOL DLG_InvokeNonAnalyticsGestures(UIView *btn, BOOL skipDirectTouchUpInside) {
+    BOOL fired = NO;
     for (UIGestureRecognizer *gr in btn.gestureRecognizers) {
-        if (![gr isKindOfClass:[UITapGestureRecognizer class]]) continue;
         @try {
             Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
             if (!targetsIvar) continue;
@@ -359,24 +398,36 @@ static void DLG_InvokeNonAnalyticsGestures(UIView *btn) {
                 if ([tName hasPrefix:@"BST"] ||
                     [aName containsString:@"UITracker"] ||
                     [tName containsString:@"Pointer"] ||
-                    [tName containsString:@"_UISelectionInteraction"]) {
+                    [tName containsString:@"_UISelectionInteraction"] ||
+                    [tName containsString:@"_UITabBarVisualProvider"]) {
                     continue;
                 }
+                if (skipDirectTouchUpInside && target == btn && [aName isEqualToString:@"onTouchUpInside"]) {
+                    continue;
+                }
+                BOOL isTapLike = ([aName containsString:@"TouchUpInside"] ||
+                                  [aName containsString:@"Click"] ||
+                                  [aName containsString:@"Tap"] ||
+                                  [aName containsString:@"Select"]);
+                if (!isTapLike) continue;
                 if (![target respondsToSelector:action]) continue;
                 NSMethodSignature *sig = [target methodSignatureForSelector:action];
                 if (!sig) continue;
                 if (sig.numberOfArguments == 2) {
                     ((void (*)(id, SEL))objc_msgSend)(target, action);
+                    fired = YES;
                 } else if (sig.numberOfArguments == 3) {
                     const char *argType = [sig getArgumentTypeAtIndex:2];
                     if (argType && argType[0] == '@') {
                         ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                        fired = YES;
                     }
                 }
             }
         } @catch (NSException * __unused ex) {
         }
     }
+    return fired;
 }
 
 static NSInteger DLG_MappedVCIndexForButton(UITabBarController *tbc, NSArray<UIView *> *buttons, NSInteger tappedIdx) {
@@ -400,22 +451,30 @@ static void DLG_TriggerDouyinButton(UIView *hostBar, UIView *btn, NSArray<UIView
             if (DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchUpInside)) return;
             if (DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchDown)) return;
         }
-        SEL clickSel = NSSelectorFromString(@"buttonClicked");
-        if ([btn respondsToSelector:clickSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(btn, clickSel);
-        }
+        if (DLG_InvokeDirectSelectorIfVoid(btn, @"buttonClicked")) return;
+        if (DLG_InvokeDirectSelectorIfVoid(btn, @"onTouchUpInside")) return;
+        DLG_InvokeNonAnalyticsGestures(btn, NO);
         return;
     }
 
     UITabBarController *tbc = DLG_FindOwningTabBarController(hostBar);
     NSUInteger prevVCIdx = tbc ? tbc.selectedIndex : NSNotFound;
+    NSInteger targetVCIdx = DLG_MappedVCIndexForButton(tbc, buttons, tappedIdx);
 
-    // 1. 按优先级尝试 UIControl 的实际单事件目标（避免 allControlEvents 组合掩码导致 actionsForTarget 返回空）
-    if ([btn isKindOfClass:[UIControl class]]) {
+    // 1. 抖音 38.4.0 的 AWENormalModeTabBarGeneralButton 真实点击入口是无参方法 onTouchUpInside（挂在手势识别器上）
+    BOOL firedDirect = DLG_InvokeDirectSelectorIfVoid(btn, @"onTouchUpInside");
+    if (tbc && tbc.selectedIndex != prevVCIdx) {
+        objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+
+    // 2. 若没有直接 onTouchUpInside，再尝试 UIControl 单事件与白名单手势目标
+    BOOL firedAlt = NO;
+    if (!firedDirect && [btn isKindOfClass:[UIControl class]]) {
         UIControl *ctrl = (UIControl *)btn;
-        BOOL firedUp = DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchUpInside);
-        if (!firedUp || (tbc && tbc.selectedIndex == prevVCIdx)) {
-            DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchDown);
+        firedAlt = DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchUpInside);
+        if (!firedAlt || (tbc && tbc.selectedIndex == prevVCIdx)) {
+            firedAlt = DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchDown) || firedAlt;
         }
         if (tbc && tbc.selectedIndex != prevVCIdx) {
             objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -423,20 +482,36 @@ static void DLG_TriggerDouyinButton(UIView *hostBar, UIView *btn, NSArray<UIView
         }
     }
 
-    // 2. 尝试非埋点的 UITapGestureRecognizer
-    DLG_InvokeNonAnalyticsGestures(btn);
-    if (tbc && tbc.selectedIndex != prevVCIdx) {
-        objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
+    if (!firedDirect) {
+        firedAlt = DLG_InvokeNonAnalyticsGestures(btn, NO) || firedAlt;
+        if (tbc && tbc.selectedIndex != prevVCIdx) {
+            objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
     }
 
-    // 3. 兜底：直接通过 AWENormalModeTabBarController 切换 selectedIndex（并记录最新值防止被同步回弹）
-    if (tbc) {
-        NSInteger targetVCIdx = DLG_MappedVCIndexForButton(tbc, buttons, tappedIdx);
-        if (targetVCIdx != NSNotFound && targetVCIdx >= 0 && targetVCIdx < (NSInteger)tbc.viewControllers.count) {
+    // 3. 兜底切换：若目标 Tab 与当前不同且未同步变化，稍等 80ms 避开异步切换竞态；仍未变再直接切 selectedIndex
+    if (tbc && targetVCIdx != NSNotFound && targetVCIdx >= 0 && targetVCIdx < (NSInteger)tbc.viewControllers.count) {
+        if ((NSUInteger)targetVCIdx == prevVCIdx) {
+            return;
+        }
+        if (!firedDirect && !firedAlt) {
             tbc.selectedIndex = (NSUInteger)targetVCIdx;
             objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
         }
+        __weak UITabBarController *weakTBC = tbc;
+        __weak UIView *weakBar = hostBar;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UITabBarController *curTBC = weakTBC;
+            UIView *curBar = weakBar;
+            if (!curTBC || !curBar || !DLG_IsEnabled()) return;
+            if (curTBC.selectedIndex == prevVCIdx && (NSUInteger)targetVCIdx < curTBC.viewControllers.count) {
+                curTBC.selectedIndex = (NSUInteger)targetVCIdx;
+                objc_setAssociatedObject(curBar, kDLGLastObservedVCKey, @(curTBC.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        });
     }
 }
 
@@ -646,26 +721,32 @@ static void hook_layoutSubviews(UIView *self, SEL _cmd) {
     DLG_ApplyAdapterToBar(self);
 }
 
+static void DLG_HandleLightModeTransition(UIView *bar, double progress) {
+    if (!DLG_IsEnabled() || gInAdapterLayout) return;
+    gInAdapterLayout = YES;
+    @try {
+        DLG_HideOriginalSubviews(bar);
+        UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
+        if (nativeBar) {
+            DLG_ApplyThemeToNativeTabBar(bar, nativeBar, progress);
+        }
+    } @finally {
+        gInAdapterLayout = NO;
+    }
+}
+
 static void hook_switchToLightModeDouble(UIView *self, SEL _cmd, double progress, id businessID) {
     if (gOrigSwitchLightModeDouble) {
         gOrigSwitchLightModeDouble(self, _cmd, progress, businessID);
     }
-    if (!DLG_IsEnabled()) return;
-    UITabBar *nativeBar = objc_getAssociatedObject(self, kDLGNativeTabBarKey);
-    if (nativeBar) {
-        DLG_ApplyThemeToNativeTabBar(self, nativeBar, progress);
-    }
+    DLG_HandleLightModeTransition(self, progress);
 }
 
 static void hook_switchToLightModeFloat(UIView *self, SEL _cmd, float progress, id businessID) {
     if (gOrigSwitchLightModeFloat) {
         gOrigSwitchLightModeFloat(self, _cmd, progress, businessID);
     }
-    if (!DLG_IsEnabled()) return;
-    UITabBar *nativeBar = objc_getAssociatedObject(self, kDLGNativeTabBarKey);
-    if (nativeBar) {
-        DLG_ApplyThemeToNativeTabBar(self, nativeBar, (double)progress);
-    }
+    DLG_HandleLightModeTransition(self, (double)progress);
 }
 
 void DLG_InstallDouyinTabBarAdapter(void) {
