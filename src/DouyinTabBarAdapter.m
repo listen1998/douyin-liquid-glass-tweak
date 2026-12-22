@@ -14,8 +14,7 @@ static const void *kDLGLastObservedVCKey  = &kDLGLastObservedVCKey;
 static const void *kDLGInitSyncDoneKey    = &kDLGInitSyncDoneKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
-static void (*gOrigSetHidden)(UIView *, SEL, BOOL) = NULL;
-static void (*gOrigSetAlpha)(UIView *, SEL, CGFloat) = NULL;
+static void (*gOrigTBCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
 static BOOL gInAdapterLayout = NO;
@@ -608,35 +607,36 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
 
         UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
-        if (DLG_IsOnRootTabScreen(bar, tbc)) {
-            if (bar.hidden) {
-                if (gOrigSetHidden) gOrigSetHidden(bar, @selector(setHidden:), NO);
-                else bar.hidden = NO;
-            }
-            if (bar.alpha < 0.99) {
-                if (gOrigSetAlpha) gOrigSetAlpha(bar, @selector(setAlpha:), 1.0);
-                else bar.alpha = 1.0;
-            }
-        }
+        BOOL isOnRoot = DLG_IsOnRootTabScreen(bar, tbc);
+        UIView *hostContainer = bar.superview;
 
         DLG_HideOriginalSubviews(bar);
+        if (!bar.hidden) bar.hidden = YES;
+        if (bar.alpha > 0.001) bar.alpha = 0.0;
+        if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
 
         UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
         DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
         BOOL createdNow = NO;
 
+        CGRect targetFrame = bar.frame;
+        if (targetFrame.size.width <= 40.0 || targetFrame.size.height < 49.0) {
+            CGFloat cw = hostContainer.bounds.size.width;
+            CGFloat ch = hostContainer.bounds.size.height;
+            targetFrame = CGRectMake(0.0, MAX(0.0, ch - 83.0), cw, 83.0);
+        }
+
         if (!nativeBar) {
             createdNow = YES;
-            nativeBar = [[UITabBar alloc] initWithFrame:bar.bounds];
+            nativeBar = [[UITabBar alloc] initWithFrame:targetFrame];
             nativeBar.tag = DLGNativeTabBarTag;
-            nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
             nativeBar.opaque = NO;
             nativeBar.backgroundColor = nil;
             nativeBar.layer.backgroundColor = NULL;
             nativeBar.barTintColor = nil;
             nativeBar.translucent = YES;
             nativeBar.clipsToBounds = NO;
-            nativeBar.userInteractionEnabled = YES;
 
             delegate = [[DLGNativeTabBarDelegate alloc] init];
             delegate.hostBar = bar;
@@ -644,20 +644,27 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
 
             objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(bar, kDLGNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [bar addSubview:nativeBar];
+            [hostContainer addSubview:nativeBar];
         } else {
             delegate.hostBar = bar;
+            if (nativeBar.superview != hostContainer) {
+                [nativeBar removeFromSuperview];
+                [hostContainer addSubview:nativeBar];
+            }
             if (nativeBar.opaque) nativeBar.opaque = NO;
             if (!DLG_ColorIsClear(nativeBar.backgroundColor)) nativeBar.backgroundColor = nil;
             if (nativeBar.layer.backgroundColor != NULL) nativeBar.layer.backgroundColor = NULL;
-            if (!nativeBar.userInteractionEnabled) nativeBar.userInteractionEnabled = YES;
-            if (bar.subviews.lastObject != nativeBar) {
-                [bar bringSubviewToFront:nativeBar];
+            if (hostContainer.subviews.lastObject != nativeBar) {
+                [hostContainer bringSubviewToFront:nativeBar];
             }
         }
 
-        if (!CGRectEqualToRect(nativeBar.frame, bar.bounds)) {
-            nativeBar.frame = bar.bounds;
+        if (nativeBar.hidden != !isOnRoot) nativeBar.hidden = !isOnRoot;
+        if (nativeBar.alpha < 0.99 && isOnRoot) nativeBar.alpha = 1.0;
+        if (nativeBar.userInteractionEnabled != isOnRoot) nativeBar.userInteractionEnabled = isOnRoot;
+
+        if (!CGRectEqualToRect(nativeBar.frame, targetFrame)) {
+            nativeBar.frame = targetFrame;
         }
         DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
 
@@ -755,29 +762,17 @@ static void hook_layoutSubviews(UIView *self, SEL _cmd) {
     DLG_ApplyAdapterToBar(self);
 }
 
-static void hook_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
-    BOOL target = hidden;
-    if (target && DLG_IsEnabled() && !gInAdapterLayout) {
-        UITabBarController *tbc = DLG_FindOwningTabBarController(self);
-        if (DLG_IsOnRootTabScreen(self, tbc)) {
-            target = NO;
+static void hook_tbcViewDidLayoutSubviews(UIViewController *self, SEL _cmd) {
+    if (gOrigTBCViewDidLayoutSubviews) {
+        gOrigTBCViewDidLayoutSubviews(self, _cmd);
+    }
+    Class barCls = NSClassFromString(@"AWENormalModeTabBar");
+    if (!barCls || !self.view) return;
+    for (UIView *sub in self.view.subviews) {
+        if ([sub isKindOfClass:barCls]) {
+            DLG_ApplyAdapterToBar(sub);
+            break;
         }
-    }
-    if (gOrigSetHidden) {
-        gOrigSetHidden(self, _cmd, target);
-    }
-}
-
-static void hook_setAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
-    CGFloat target = alpha;
-    if (target < 0.01 && DLG_IsEnabled() && !gInAdapterLayout) {
-        UITabBarController *tbc = DLG_FindOwningTabBarController(self);
-        if (DLG_IsOnRootTabScreen(self, tbc)) {
-            target = 1.0;
-        }
-    }
-    if (gOrigSetAlpha) {
-        gOrigSetAlpha(self, _cmd, target);
     }
 }
 
@@ -818,14 +813,12 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
     }
 
-    IMP origHidden = NULL;
-    if (DLG_SwizzleInstanceMethod(barCls, @selector(setHidden:), (IMP)hook_setHidden, &origHidden)) {
-        gOrigSetHidden = (void (*)(UIView *, SEL, BOOL))origHidden;
-    }
-
-    IMP origAlpha = NULL;
-    if (DLG_SwizzleInstanceMethod(barCls, @selector(setAlpha:), (IMP)hook_setAlpha, &origAlpha)) {
-        gOrigSetAlpha = (void (*)(UIView *, SEL, CGFloat))origAlpha;
+    Class tbcCls = NSClassFromString(@"AWENormalModeTabBarController");
+    if (tbcCls) {
+        IMP origTBC = NULL;
+        if (DLG_SwizzleInstanceMethod(tbcCls, @selector(viewDidLayoutSubviews), (IMP)hook_tbcViewDidLayoutSubviews, &origTBC)) {
+            gOrigTBCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origTBC;
+        }
     }
 
     SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");
