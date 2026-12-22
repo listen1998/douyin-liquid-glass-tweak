@@ -24,6 +24,8 @@ static void (*gOrigFeedSetFrame)(UIView *, SEL, CGRect) = NULL;
 static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
 static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
+static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
+static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
@@ -1091,6 +1093,78 @@ static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
     DLG_RunOverlayLayoutHook(self, _cmd, gOrigInteractionViewDidLayout, YES);
 }
 
+static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (gOrigDCFeedViewDidLayout) {
+        gOrigDCFeedViewDidLayout(self, _cmd);
+    }
+    if (!DLG_IsEnabled() || !self.view) return;
+    CGFloat sh = self.view.bounds.size.height;
+    CGFloat sw = self.view.bounds.size.width;
+    if (sh < 700.0 || sw < 300.0) return;
+
+    for (UIView *sub in self.view.subviews) {
+        if (![sub isKindOfClass:[UICollectionView class]]) continue;
+        UICollectionView *cv = (UICollectionView *)sub;
+        CGRect f = cv.frame;
+        if (fabs(f.size.width - sw) > 2.0) continue;
+        CGFloat endY = f.origin.y + f.size.height;
+        CGFloat diff = sh - endY;
+        if (diff >= 45.0 && diff <= 105.0) {
+            f.size.height = sh - f.origin.y;
+            cv.frame = f;
+            UIEdgeInsets inset = cv.contentInset;
+            if (inset.bottom < diff) {
+                inset.bottom = diff;
+                cv.contentInset = inset;
+            }
+        }
+    }
+}
+
+static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat delta, NSUInteger depth) {
+    if (!view || depth > 3 || view.hidden || view.alpha <= 0.01) return;
+    if (view != root) {
+        CGRect f = [view convertRect:view.bounds toView:root];
+        CGFloat endY = f.origin.y + f.size.height;
+        BOOL isBottomAnchored = (f.origin.y >= sh * 0.50 && f.size.height < sh * 0.45 && endY >= sh - 30.0);
+        if (isBottomAnchored) {
+            if (CGAffineTransformIsIdentity(view.transform)) {
+                view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
+            }
+            return;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        DLG_ShiftBottomSubtree(sub, root, sh, delta, depth + 1);
+    }
+}
+
+static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
+    if (!view || depth > 3) return;
+    if (!CGAffineTransformIsIdentity(view.transform)) {
+        view.transform = CGAffineTransformIdentity;
+    }
+    for (UIView *sub in view.subviews) {
+        DLG_ResetTransformSubtree(sub, depth + 1);
+    }
+}
+
+static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (gOrigLivePreStreamViewDidLayout) {
+        gOrigLivePreStreamViewDidLayout(self, _cmd);
+    }
+    if (!self.view) return;
+    if (!DLG_IsEnabled()) {
+        DLG_ResetTransformSubtree(self.view, 0);
+        return;
+    }
+    CGFloat delta = DLG_AncestorExtendedFeedDelta(self.view);
+    CGFloat sh = self.view.bounds.size.height;
+    if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0) {
+        DLG_ShiftBottomSubtree(self.view, self.view, sh, delta, 0);
+    }
+}
+
 static void hook_updateTabBarButtons(UIView *self, SEL _cmd, id buttons) {
     if (gOrigUpdateTabBarButtons) {
         gOrigUpdateTabBarButtons(self, _cmd, buttons);
@@ -1183,6 +1257,22 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origInt = NULL;
         if (DLG_SwizzleInstanceMethod(interactionCls, @selector(viewDidLayoutSubviews), (IMP)hook_interactionViewDidLayout, &origInt)) {
             gOrigInteractionViewDidLayout = (void (*)(UIViewController *, SEL))origInt;
+        }
+    }
+
+    Class dcFeedCls = NSClassFromString(@"AWEDCFeedListViewController");
+    if (dcFeedCls) {
+        IMP origDC = NULL;
+        if (DLG_SwizzleInstanceMethod(dcFeedCls, @selector(viewDidLayoutSubviews), (IMP)hook_dcFeedViewDidLayout, &origDC)) {
+            gOrigDCFeedViewDidLayout = (void (*)(UIViewController *, SEL))origDC;
+        }
+    }
+
+    Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
+    if (livePreCls) {
+        IMP origLive = NULL;
+        if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
+            gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
         }
     }
 }
