@@ -1,0 +1,24 @@
+# Build outputs
+build/
+dist/
+*.dylib
+*.ipa
+*.deb
+*.dSYM/
+*.o
+
+# Extracted IPAs / local inspection
+extracted/
+*.app/
+*.appex/
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Signing secrets (never commit!)
+*.p12
+*.mobileprovision
+.signing.env

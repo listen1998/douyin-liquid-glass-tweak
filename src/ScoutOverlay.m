@@ -1,0 +1,612 @@
+#import "ScoutOverlay.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+static const void *kDLGGestureInstalledKey = &kDLGGestureInstalledKey;
+
+static BOOL DLG_IsNativeLiquidGlassAvailable(void) {
+    if (@available(iOS 26.0, *)) {
+        Class cls = NSClassFromString(@"UIGlassEffect");
+        return cls != nil && [cls respondsToSelector:@selector(effectWithStyle:)];
+    }
+    return NO;
+}
+
+static UIWindow *DLG_FindActiveKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) return w;
+            if (!fallback && !w.hidden) fallback = w;
+        }
+    }
+    return fallback;
+}
+
+static UIViewController *DLG_TopViewController(UIViewController *root) {
+    while (root.presentedViewController) {
+        root = root.presentedViewController;
+    }
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)root;
+        if (nav.visibleViewController) return DLG_TopViewController(nav.visibleViewController);
+    }
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        UITabBarController *tab = (UITabBarController *)root;
+        if (tab.selectedViewController) return DLG_TopViewController(tab.selectedViewController);
+    }
+    return root;
+}
+
+static NSString *DLG_DescribeColor(UIColor *color) {
+    if (!color) return @"nil";
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        if (a <= 0.001) return @"clear";
+        return [NSString stringWithFormat:@"#%02X%02X%02X(%.2f)",
+                (int)(r * 255.0 + 0.5), (int)(g * 255.0 + 0.5), (int)(b * 255.0 + 0.5), a];
+    }
+    return [color description];
+}
+
+static UIViewController *DLG_OwningVC(UIView *view) {
+    UIResponder *r = view.nextResponder;
+    NSUInteger steps = 0;
+    while (r && steps < 12) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            return (UIViewController *)r;
+        }
+        r = r.nextResponder;
+        steps++;
+    }
+    return nil;
+}
+
+static NSString *DLG_DescribeSystemAndPlist(UIWindow *window) {
+    NSDictionary *info = [NSBundle mainBundle].infoDictionary ?: @{};
+    id compat = info[@"UIDesignRequiresCompatibility"];
+    NSString *compatStr = compat ? [NSString stringWithFormat:@"%@", compat] : @"未设置(默认NO)";
+    UIUserInterfaceStyle style = window.traitCollection.userInterfaceStyle;
+    NSString *styleStr = (style == UIUserInterfaceStyleDark) ? @"Dark" :
+                         (style == UIUserInterfaceStyleLight ? @"Light" : @"Unspecified");
+
+    return [NSString stringWithFormat:
+            @"=== App 与系统信息 ===\n"
+            @"BundleID: %@\n"
+            @"Version: %@ (build %@)\n"
+            @"UIDesignRequiresCompatibility: %@\n"
+            @"UIGlassEffect: %@\n"
+            @"Screen: %.0fx%.0f safeTop=%.0f safeBottom=%.0f style=%@",
+            info[@"CFBundleIdentifier"] ?: @"?",
+            info[@"CFBundleShortVersionString"] ?: @"?",
+            info[@"CFBundleVersion"] ?: @"?",
+            compatStr,
+            DLG_IsNativeLiquidGlassAvailable() ? @"可用" : @"不可用",
+            window.bounds.size.width,
+            window.bounds.size.height,
+            window.safeAreaInsets.top,
+            window.safeAreaInsets.bottom,
+            styleStr];
+}
+
+static NSString *DLG_DescribeControlActions(UIControl *ctrl) {
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    UIControlEvents events = ctrl.allControlEvents;
+    for (id target in ctrl.allTargets) {
+        NSArray<NSString *> *acts = [ctrl actionsForTarget:target forControlEvent:events];
+        for (NSString *act in acts) {
+            if (items.count >= 4) break;
+            [items addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([target class]), act]];
+        }
+    }
+    return items.count > 0 ? [NSString stringWithFormat:@" acts=[%@]", [items componentsJoinedByString:@","]] : @"";
+}
+
+static NSString *DLG_DescribeGestureTargets(UIView *view) {
+    if (view.gestureRecognizers.count == 0) return @"";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        @try {
+            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+            if (!targetsIvar) continue;
+            id targets = object_getIvar(gr, targetsIvar);
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            for (id container in (NSArray *)targets) {
+                if (parts.count >= 3) break;
+                Ivar tIvar = class_getInstanceVariable([container class], "_target");
+                Ivar aIvar = class_getInstanceVariable([container class], "_action");
+                if (!tIvar || !aIvar) continue;
+                id target = object_getIvar(container, tIvar);
+                ptrdiff_t offset = ivar_getOffset(aIvar);
+                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
+                if (target && action) {
+                    [parts addObject:[NSString stringWithFormat:@"%@.%@",
+                                      NSStringFromClass([target class]), NSStringFromSelector(action)]];
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+    return parts.count > 0
+        ? [NSString stringWithFormat:@" gest=%lu[%@]", (unsigned long)view.gestureRecognizers.count, [parts componentsJoinedByString:@","]]
+        : [NSString stringWithFormat:@" gest=%lu", (unsigned long)view.gestureRecognizers.count];
+}
+
+static void DLG_AppendViewTree(UIView *view,
+                               UIView *root,
+                               NSUInteger depth,
+                               NSUInteger maxDepth,
+                               NSUInteger maxLines,
+                               NSMutableArray<NSString *> *outLines) {
+    if (!view || outLines.count >= maxLines) return;
+
+    NSMutableString *indent = [NSMutableString string];
+    for (NSUInteger i = 0; i < depth; i++) [indent appendString:@"  "];
+
+    CGRect f = [view convertRect:view.bounds toView:root];
+    NSMutableString *extra = [NSMutableString string];
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        UIVisualEffect *eff = ((UIVisualEffectView *)view).effect;
+        [extra appendFormat:@" eff=%@", eff ? NSStringFromClass([eff class]) : @"nil"];
+    } else if ([view isKindOfClass:[UILabel class]]) {
+        NSString *txt = ((UILabel *)view).text;
+        if (txt.length > 0) [extra appendFormat:@" txt=\"%@\"", txt];
+    } else if ([view isKindOfClass:[UIImageView class]]) {
+        UIImage *img = ((UIImageView *)view).image;
+        if (img) {
+            [extra appendFormat:@" img=Y(%.0fx%.0f@%.0fx) cr=%.0f",
+             img.size.width, img.size.height, img.scale, view.layer.cornerRadius];
+        } else {
+            [extra appendString:@" img=N"];
+        }
+    } else if ([view isKindOfClass:[UIControl class]]) {
+        [extra appendString:@" ctrl"];
+        [extra appendString:DLG_DescribeControlActions((UIControl *)view)];
+    }
+    [extra appendString:DLG_DescribeGestureTargets(view)];
+
+    NSString *superName = (depth == 0 && view.superview)
+        ? [NSString stringWithFormat:@" super=%@", NSStringFromClass([view.superview class])]
+        : @"";
+
+    [outLines addObject:[NSString stringWithFormat:@"%@%@%@ (x=%.0f y=%.0f w=%.0f h=%.0f) bg=%@ opq=%d clip=%d ui=%d a=%.2f%s%@ sub=%lu",
+                         indent,
+                         NSStringFromClass([view class]),
+                         superName,
+                         f.origin.x, f.origin.y, f.size.width, f.size.height,
+                         DLG_DescribeColor(view.backgroundColor),
+                         view.opaque ? 1 : 0,
+                         view.clipsToBounds ? 1 : 0,
+                         view.userInteractionEnabled ? 1 : 0,
+                         view.alpha,
+                         view.hidden ? " HID" : "",
+                         extra,
+                         (unsigned long)view.subviews.count]];
+
+    if (depth >= maxDepth) return;
+    for (UIView *sub in view.subviews) {
+        DLG_AppendViewTree(sub, root, depth + 1, maxDepth, maxLines, outLines);
+    }
+}
+
+static void DLG_AppendAncestorsAndSiblings(UIView *target, UIView *root, NSMutableArray<NSString *> *outLines) {
+    if (!target || !target.superview) return;
+    [outLines addObject:@"=== 父级与同级视图 ==="];
+
+    UIView *parent = target.superview;
+    NSUInteger bottomConstraints = 0;
+    for (NSLayoutConstraint *c in parent.constraints) {
+        if (!c.active) continue;
+        if (c.firstAttribute == NSLayoutAttributeBottom || c.secondAttribute == NSLayoutAttributeBottom) {
+            bottomConstraints++;
+        }
+    }
+
+    NSUInteger sibCount = 0;
+    for (UIView *sib in parent.subviews) {
+        if (sibCount >= 8 && sib != target) continue;
+        sibCount++;
+        CGRect f = [sib convertRect:sib.bounds toView:root];
+        NSString *mark = (sib == target) ? @" <-- TARGET" : @"";
+        [outLines addObject:[NSString stringWithFormat:@"  sib: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d clip=%d al=%d sab=%.0f a=%.2f%s%@",
+                             NSStringFromClass([sib class]),
+                             f.origin.y, f.size.height, f.size.width,
+                             DLG_DescribeColor(sib.backgroundColor),
+                             sib.opaque ? 1 : 0,
+                             sib.clipsToBounds ? 1 : 0,
+                             sib.translatesAutoresizingMaskIntoConstraints ? 0 : 1,
+                             sib.safeAreaInsets.bottom,
+                             sib.alpha,
+                             sib.hidden ? " HID" : "",
+                             mark]];
+        if (sib != target && f.size.width >= parent.bounds.size.width * 0.9 && sib.subviews.count > 0) {
+            NSUInteger shown = 0;
+            for (UIView *csub in sib.subviews) {
+                if (shown >= 3) break;
+                CGRect cf = [csub convertRect:csub.bounds toView:root];
+                UIViewController *cvc = DLG_OwningVC(csub);
+                [outLines addObject:[NSString stringWithFormat:@"    sib> %@ (y=%.0f h=%.0f w=%.0f) bg=%@ sab=%.0f vc=%@ asab=%.0f",
+                                     NSStringFromClass([csub class]),
+                                     cf.origin.y, cf.size.height, cf.size.width,
+                                     DLG_DescribeColor(csub.backgroundColor),
+                                     csub.safeAreaInsets.bottom,
+                                     cvc ? NSStringFromClass([cvc class]) : @"nil",
+                                     cvc ? cvc.additionalSafeAreaInsets.bottom : 0.0]];
+                shown++;
+            }
+        }
+    }
+
+    UIViewController *owner = DLG_OwningVC(target);
+    [outLines addObject:[NSString stringWithFormat:@"  ownerVC=%@ asab=%.0f parent.sab=%.0f bottomConstraints=%lu",
+                         owner ? NSStringFromClass([owner class]) : @"nil",
+                         owner ? owner.additionalSafeAreaInsets.bottom : 0.0,
+                         parent.safeAreaInsets.bottom,
+                         (unsigned long)bottomConstraints]];
+
+    UIView *cur = parent;
+    NSUInteger level = 1;
+    while (cur && level <= 5) {
+        CGRect f = [cur convertRect:cur.bounds toView:root];
+        [outLines addObject:[NSString stringWithFormat:@"  up%lu: %@ (y=%.0f h=%.0f w=%.0f) bg=%@ opq=%d",
+                             (unsigned long)level,
+                             NSStringFromClass([cur class]),
+                             f.origin.y, f.size.height, f.size.width,
+                             DLG_DescribeColor(cur.backgroundColor),
+                             cur.opaque ? 1 : 0]];
+        cur = cur.superview;
+        level++;
+    }
+}
+
+static NSString *DLG_DumpFilteredClassInfo(Class cls) {
+    if (!cls) return @"类为空";
+    NSArray<NSString *> *kws = @[
+        @"bar", @"tab", @"item", @"index", @"select", @"theme", @"dark", @"light",
+        @"style", @"hidden", @"alpha", @"height", @"click", @"tap", @"plus",
+        @"publish", @"shoot", @"badge", @"reddot", @"delegate", @"stack", @"container"
+    ];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    Class superCls = class_getSuperclass(cls);
+    [lines addObject:[NSString stringWithFormat:@"=== 类结构: %@ : %@ ===",
+                      NSStringFromClass(cls), superCls ? NSStringFromClass(superCls) : @"nil"]];
+
+    unsigned int pCount = 0;
+    objc_property_t *props = class_copyPropertyList(cls, &pCount);
+    for (unsigned int i = 0; i < pCount; i++) {
+        NSString *name = [NSString stringWithUTF8String:property_getName(props[i])];
+        NSString *low = name.lowercaseString;
+        for (NSString *kw in kws) {
+            if ([low containsString:kw]) {
+                [lines addObject:[NSString stringWithFormat:@"  @prop %@", name]];
+                break;
+            }
+        }
+    }
+    if (props) free(props);
+
+    unsigned int mCount = 0;
+    Method *methods = class_copyMethodList(cls, &mCount);
+    NSUInteger mShown = 0;
+    for (unsigned int i = 0; i < mCount && mShown < 60; i++) {
+        NSString *name = NSStringFromSelector(method_getName(methods[i]));
+        NSString *low = name.lowercaseString;
+        for (NSString *kw in kws) {
+            if ([low containsString:kw]) {
+                [lines addObject:[NSString stringWithFormat:@"  - %@", name]];
+                mShown++;
+                break;
+            }
+        }
+    }
+    if (methods) free(methods);
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+static NSArray<UIView *> *DLG_ScanBottomBarCandidates(UIWindow *window) {
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    if (!window) return candidates;
+
+    CGFloat screenW = window.bounds.size.width;
+    CGFloat screenH = window.bounds.size.height;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window];
+    NSUInteger visited = 0;
+
+    while (queue.count > 0 && visited < 1500 && candidates.count < 25) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+
+        if (v.hidden || v.alpha <= 0.01) continue;
+        CGRect f = [v convertRect:v.bounds toView:window];
+        NSString *clsName = NSStringFromClass([v class]);
+        NSString *low = clsName.lowercaseString;
+        BOOL isTabBar = [v isKindOfClass:[UITabBar class]];
+        BOOL bottomWide = (f.size.width >= screenW * 0.7 &&
+                           f.size.height >= 36.0 &&
+                           f.size.height <= 140.0 &&
+                           CGRectGetMaxY(f) >= screenH - 160.0);
+        BOOL nameHit = ([low containsString:@"tab"] || [low containsString:@"bar"] ||
+                        [low containsString:@"bottom"] || [low containsString:@"nav"]);
+
+        if (isTabBar || (bottomWide && (nameHit || v.subviews.count >= 3))) {
+            [candidates addObject:v];
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return candidates;
+}
+
+static UIView *DLG_PickBestCandidate(NSArray<UIView *> *candidates) {
+    UIView *best = nil;
+    NSInteger bestScore = -1;
+    for (UIView *v in candidates) {
+        NSString *low = NSStringFromClass([v class]).lowercaseString;
+        NSInteger score = 0;
+        if ([v isKindOfClass:[UITabBar class]]) score += 50;
+        if ([low containsString:@"tabbar"]) score += 40;
+        if ([low containsString:@"bottom"]) score += 20;
+        if ([low containsString:@"tab"]) score += 15;
+        if ([low containsString:@"bar"]) score += 10;
+        if (v.subviews.count >= 3) score += 10;
+        if (score > bestScore) {
+            bestScore = score;
+            best = v;
+        }
+    }
+    return best ?: candidates.firstObject;
+}
+
+static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable targetView) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:DLG_DescribeSystemAndPlist(window)];
+
+    NSArray<UIView *> *candidates = DLG_ScanBottomBarCandidates(window);
+    if (!targetView) {
+        [lines addObject:@"\n=== 底部栏候选列表 ==="];
+        if (candidates.count == 0) {
+            [lines addObject:@"未自动检测到明显的底部栏候选视图，请打开 FLEX 手动点击底部栏查看类名。"];
+            return [lines componentsJoinedByString:@"\n"];
+        }
+        for (NSUInteger i = 0; i < candidates.count; i++) {
+            UIView *v = candidates[i];
+            CGRect f = [v convertRect:v.bounds toView:window];
+            UIViewController *vc = DLG_OwningVC(v);
+            [lines addObject:[NSString stringWithFormat:@"#%lu %@ (y=%.0f h=%.0f w=%.0f) bg=%@ sub=%lu vc=%@",
+                              (unsigned long)(i + 1),
+                              NSStringFromClass([v class]),
+                              f.origin.y, f.size.height, f.size.width,
+                              DLG_DescribeColor(v.backgroundColor),
+                              (unsigned long)v.subviews.count,
+                              vc ? NSStringFromClass([vc class]) : @"nil"]];
+        }
+        targetView = DLG_PickBestCandidate(candidates);
+    }
+
+    if (targetView) {
+        [lines addObject:@""];
+        DLG_AppendAncestorsAndSiblings(targetView, window, lines);
+        [lines addObject:@"=== 目标视图树 ==="];
+        DLG_AppendViewTree(targetView, window, 0, 5, 220, lines);
+        [lines addObject:@""];
+        [lines addObject:DLG_DumpFilteredClassInfo([targetView class])];
+    }
+
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+@interface DLGScoutHandler : NSObject
++ (instancetype)shared;
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture;
+@end
+
+@implementation DLGScoutHandler
+
++ (instancetype)shared {
+    static DLGScoutHandler *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[DLGScoutHandler alloc] init];
+    });
+    return instance;
+}
+
+- (void)presentReport:(NSString *)report title:(NSString *)title onVC:(UIViewController *)topVC {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:report
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制报告"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        [UIPasteboard generalPasteboard].string = report;
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [topVC presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+
+    UIWindow *window = DLG_FindActiveKeyWindow();
+    if (!window || !window.rootViewController) return;
+    UIViewController *topVC = DLG_TopViewController(window.rootViewController);
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"DouyinLG Scout 侦察面板"
+                                                                   message:@"一次性采集底栏类名、视图树、点击回调与明暗主题信息"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"一键扫描底栏并生成完整报告"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        NSString *report = DLG_BuildOneShotReport(window, nil);
+        [self presentReport:report title:@"抖音底栏侦察报告" onVC:topVC];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"选择候选底栏深入导出…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        NSArray<UIView *> *candidates = DLG_ScanBottomBarCandidates(window);
+        UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"选择候选底栏"
+                                                                        message:@"选择后将导出其父级/同级、视图树和类结构"
+                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
+        NSUInteger maxItems = MIN(candidates.count, (NSUInteger)10);
+        for (NSUInteger i = 0; i < maxItems; i++) {
+            UIView *v = candidates[i];
+            CGRect f = [v convertRect:v.bounds toView:window];
+            NSString *label = [NSString stringWithFormat:@"%@ (y=%.0f h=%.0f)",
+                               NSStringFromClass([v class]), f.origin.y, f.size.height];
+            [picker addAction:[UIAlertAction actionWithTitle:label
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(UIAlertAction * _Nonnull act) {
+                (void)act;
+                NSString *report = DLG_BuildOneShotReport(window, v);
+                [self presentReport:report title:label onVC:topVC];
+            }]];
+        }
+        [picker addAction:[UIAlertAction actionWithTitle:@"手动输入类名…"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull act) {
+            (void)act;
+            UIAlertController *input = [UIAlertController alertControllerWithTitle:@"输入目标类名"
+                                                                           message:@"例如：AWETabBar"
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [input addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+                tf.placeholder = @"ClassName";
+                tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                tf.autocorrectionType = UITextAutocorrectionTypeNo;
+            }];
+            [input addAction:[UIAlertAction actionWithTitle:@"导出"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction * _Nonnull okAct) {
+                (void)okAct;
+                NSString *clsName = input.textFields.firstObject.text ?: @"";
+                Class cls = NSClassFromString(clsName);
+                if (!cls) {
+                    [self presentReport:[NSString stringWithFormat:@"未找到类：%@", clsName]
+                                  title:@"导出失败"
+                                   onVC:topVC];
+                    return;
+                }
+                UIView *found = nil;
+                NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:window];
+                while (q.count > 0) {
+                    UIView *cur = q.firstObject;
+                    [q removeObjectAtIndex:0];
+                    if ([cur isKindOfClass:cls]) { found = cur; break; }
+                    [q addObjectsFromArray:cur.subviews];
+                }
+                NSString *report = found ? DLG_BuildOneShotReport(window, found)
+                                         : DLG_DumpFilteredClassInfo(cls);
+                [self presentReport:report title:clsName onVC:topVC];
+            }]];
+            [input addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+            [topVC presentViewController:input animated:YES completion:nil];
+        }]];
+        [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        if (picker.popoverPresentationController) {
+            picker.popoverPresentationController.sourceView = window;
+            picker.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                         CGRectGetMidY(window.bounds), 1, 1);
+        }
+        [topVC presentViewController:picker animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"检查 Info.plist 与 UIGlassEffect"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        [self presentReport:DLG_DescribeSystemAndPlist(window) title:@"系统与 Info.plist" onVC:topVC];
+    }]];
+
+    BOOL flexLoaded = (NSClassFromString(@"FLEXManager") != nil);
+    [sheet addAction:[UIAlertAction actionWithTitle:(flexLoaded ? @"打开 FLEX 调试器" : @"打开 FLEX (需先注入 FLEX.dylib)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        Class flexCls = NSClassFromString(@"FLEXManager");
+        SEL sharedSel = @selector(sharedManager);
+        SEL showSel = @selector(showExplorer);
+        if (flexCls && [flexCls respondsToSelector:sharedSel]) {
+            id mgr = ((id (*)(id, SEL))objc_msgSend)(flexCls, sharedSel);
+            if (mgr && [mgr respondsToSelector:showSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(mgr, showSel);
+                return;
+            }
+        }
+        [self presentReport:@"未检测到 FLEX.dylib。\n可在 GitHub Actions 运行 Build FLEX dylib workflow 获取后与本 dylib 一起注入。"
+                      title:@"提示"
+                       onVC:topVC];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = window;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(window.bounds),
+                                                                    CGRectGetMidY(window.bounds), 1, 1);
+    }
+    [topVC presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+static void DLG_ShowStartupBadge(UIWindow *window) {
+    CGFloat topY = MAX(window.safeAreaInsets.top + 8.0, 56.0);
+    CGFloat width = MIN(window.bounds.size.width - 40.0, 310.0);
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) * 0.5, topY, width, 34.0)];
+    BOOL glassOK = DLG_IsNativeLiquidGlassAvailable();
+    badge.text = glassOK ? @"DouyinLG Scout 已加载 · 三指长按扫描"
+                         : @"DouyinLG Scout 已加载 · 无 UIGlassEffect";
+    badge.textColor = [UIColor whiteColor];
+    badge.backgroundColor = [glassOK ? [UIColor systemGreenColor] : [UIColor systemOrangeColor] colorWithAlphaComponent:0.88];
+    badge.font = [UIFont boldSystemFontOfSize:12.5];
+    badge.textAlignment = NSTextAlignmentCenter;
+    badge.layer.cornerRadius = 17.0;
+    badge.clipsToBounds = YES;
+    badge.alpha = 0.0;
+    [window addSubview:badge];
+
+    [UIView animateWithDuration:0.25 animations:^{
+        badge.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{
+                badge.alpha = 0.0;
+            } completion:^(BOOL done) {
+                (void)done;
+                [badge removeFromSuperview];
+            }];
+        });
+    }];
+}
+
+void DLG_InstallScoutOverlay(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIWindow *window = DLG_FindActiveKeyWindow();
+        if (!window) return;
+
+        if (!objc_getAssociatedObject(window, kDLGGestureInstalledKey)) {
+            UILongPressGestureRecognizer *press =
+                [[UILongPressGestureRecognizer alloc] initWithTarget:[DLGScoutHandler shared]
+                                                              action:@selector(handleThreeFingerLongPress:)];
+            press.numberOfTouchesRequired = 3;
+            press.minimumPressDuration = 0.8;
+            press.cancelsTouchesInView = NO;
+            [window addGestureRecognizer:press];
+            objc_setAssociatedObject(window, kDLGGestureInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        DLG_ShowStartupBadge(window);
+    });
+}

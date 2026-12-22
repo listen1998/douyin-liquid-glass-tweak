@@ -1,0 +1,79 @@
+name: Build FLEX dylib
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-flex:
+    runs-on: macos-latest
+
+    steps:
+      - name: Select newest Xcode
+        run: |
+          SELECTED=""
+          BEST_SDK=0
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app/Contents/Developer" ] || continue
+            VER=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun -sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
+            MAJOR="${VER%%.*}"
+            if [[ "$MAJOR" =~ ^[0-9]+$ ]] && [ "$MAJOR" -ge "$BEST_SDK" ]; then
+              BEST_SDK="$MAJOR"
+              SELECTED="$app/Contents/Developer"
+            fi
+          done
+          if [ -n "$SELECTED" ]; then
+            sudo xcode-select -s "$SELECTED"
+          fi
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+
+      - name: Clone official FLEXTool/FLEX
+        run: |
+          git clone --depth 1 https://github.com/FLEXTool/FLEX.git FLEX-src
+
+      - name: Build FLEX.framework and export standalone FLEX.dylib
+        run: |
+          cd FLEX-src
+          echo "Available schemes:"
+          xcodebuild -project FLEX.xcodeproj -list
+
+          xcodebuild -project FLEX.xcodeproj \
+            -scheme FLEX \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ../DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
+            MACH_O_TYPE=mh_dylib \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            OTHER_CFLAGS='$(inherited) -Wno-deprecated-declarations -Wno-strict-prototypes -Wno-unsupported-availability-guard' \
+            build
+
+          mkdir -p ../dist
+          FRAMEWORK_PATH="$(find ../DerivedData/Build/Products/Release-iphoneos -maxdepth 2 -name 'FLEX.framework' | head -n 1)"
+          if [ -z "$FRAMEWORK_PATH" ] || [ ! -f "$FRAMEWORK_PATH/FLEX" ]; then
+            echo "ERROR: FLEX.framework binary not found"
+            find ../DerivedData/Build/Products -maxdepth 3 || true
+            exit 1
+          fi
+
+          echo "Contents of FLEX.framework:"
+          ls -la "$FRAMEWORK_PATH"
+
+          cp "$FRAMEWORK_PATH/FLEX" ../dist/FLEX.dylib
+          install_name_tool -id "@rpath/FLEX.dylib" ../dist/FLEX.dylib
+          strip -x ../dist/FLEX.dylib
+
+          file ../dist/FLEX.dylib
+          ls -lh ../dist/FLEX.dylib
+          otool -L ../dist/FLEX.dylib
+
+      - name: Upload FLEX.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLEX-dylib
+          path: dist/FLEX.dylib
+          if-no-files-found: error

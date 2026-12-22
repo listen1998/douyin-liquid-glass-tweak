@@ -1,0 +1,63 @@
+name: Build dylib
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tweak_name:
+        description: "输出 dylib 名称（不含后缀）"
+        required: false
+        default: "DouyinLiquidGlass"
+      min_ios:
+        description: "最低支持 iOS 版本"
+        required: false
+        default: "26.0"
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode (prefer iOS 26+ SDK)
+        run: |
+          echo "Available Xcodes:"
+          ls -d /Applications/Xcode*.app || true
+          SELECTED=""
+          BEST_SDK=0
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app/Contents/Developer" ] || continue
+            VER=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun -sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
+            MAJOR="${VER%%.*}"
+            echo "  $app -> iOS SDK $VER"
+            if [[ "$MAJOR" =~ ^[0-9]+$ ]] && [ "$MAJOR" -ge "$BEST_SDK" ]; then
+              BEST_SDK="$MAJOR"
+              SELECTED="$app/Contents/Developer"
+            fi
+          done
+          if [ -n "$SELECTED" ]; then
+            echo "Selecting DEVELOPER_DIR=$SELECTED (iOS SDK major=$BEST_SDK)"
+            sudo xcode-select -s "$SELECTED"
+          fi
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+
+      - name: Build zero-dependency arm64 dylib
+        env:
+          TWEAK_NAME: ${{ inputs.tweak_name || 'DouyinLiquidGlass' }}
+          MIN_IOS: ${{ inputs.min_ios || '26.0' }}
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.tweak_name || 'DouyinLiquidGlass' }}-dylib
+          path: dist/*.dylib
+          if-no-files-found: error
