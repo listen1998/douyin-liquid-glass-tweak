@@ -1,4 +1,5 @@
 #import "ScoutOverlay.h"
+#import "DouyinTabBarAdapter.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -437,9 +438,32 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
     if (!window || !window.rootViewController) return;
     UIViewController *topVC = DLG_TopViewController(window.rootViewController);
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"DouyinLG Scout 侦察面板"
-                                                                   message:@"一次性采集底栏类名、视图树、点击回调与明暗主题信息"
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL enabled = [([defaults objectForKey:DLGConfigEnabledKey] ?: @YES) boolValue];
+    NSInteger themeMode = [([defaults objectForKey:DLGConfigThemeModeKey] ?: @0) integerValue];
+    NSString *themeLabel = (themeMode == 1) ? @"强制深色" : ((themeMode == 2) ? @"强制浅色" : @"自动跟随宿主");
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"DouyinLG 调试面板"
+                                                                   message:[NSString stringWithFormat:@"液态玻璃底栏: %@ | 明暗: %@",
+                                                                            enabled ? @"开启" : @"关闭", themeLabel]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(enabled ? @"关闭液态玻璃底栏 (恢复原版)" : @"开启液态玻璃底栏")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        [defaults setBool:!enabled forKey:DLGConfigEnabledKey];
+        DLG_RefreshAllDouyinTabBars();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"切换明暗模式 (自动 / 深色 / 浅色)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull a) {
+        (void)a;
+        NSInteger next = (themeMode + 1) % 3;
+        [defaults setInteger:next forKey:DLGConfigThemeModeKey];
+        DLG_RefreshAllDouyinTabBars();
+    }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"一键扫描底栏并生成完整报告"
                                               style:UIAlertActionStyleDefault
