@@ -31,7 +31,6 @@ static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) =
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
-static void (*gOrigLiveSetBottomOffset)(UIViewController *, SEL, double) = NULL;
 static void (*gOrigMallViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
@@ -253,9 +252,9 @@ static NSString *DLG_FirstLabelText(UIView *view) {
 
 static UIImage *DLG_ExtractPlusImage(UIView *plusBtn) {
     (void)plusBtn;
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22.0
-                                                                                      weight:UIImageSymbolWeightMedium];
-    return [UIImage systemImageNamed:@"plus.app" withConfiguration:cfg];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:21.0
+                                                                                      weight:UIImageSymbolWeightSemibold];
+    return [UIImage systemImageNamed:@"plus" withConfiguration:cfg];
 }
 
 static NSString *DLG_ReadBadgeValue(UIView *button) {
@@ -872,7 +871,6 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 if (DLG_IsPlusButton(btn)) {
                     UIImage *plusImg = DLG_ExtractPlusImage(btn);
                     item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
-                    item.imageInsets = UIEdgeInsetsMake(5.0, 0.0, -5.0, 0.0);
                 } else {
                     NSString *title = DLG_FirstLabelText(btn) ?: @"";
                     item = [[UITabBarItem alloc] initWithTitle:title
@@ -1033,6 +1031,17 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
                 (self.view.bounds.size.height - tv.rowHeight) <= 105.0) {
                 tv.rowHeight = self.view.bounds.size.height;
             }
+            for (UITableViewCell *cell in tv.visibleCells) {
+                CGRect cf = cell.frame;
+                if (fabs(cf.size.height - tv.bounds.size.height) > 0.5 &&
+                    (tv.bounds.size.height - cf.size.height) >= 45.0 &&
+                    (tv.bounds.size.height - cf.size.height) <= 105.0) {
+                    cf.size.height = tv.bounds.size.height;
+                    cell.frame = cf;
+                    [cell setNeedsLayout];
+                    [cell layoutIfNeeded];
+                }
+            }
         }
     }
 }
@@ -1165,42 +1174,45 @@ static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
     }
 }
 
-static char kDLGLiveOrigOffsetKey;
-static char kDLGLiveAppliedOffsetKey;
+static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat delta, NSUInteger depth) {
+    if (!view || depth > 8 || view.hidden || view.alpha <= 0.01) return;
+    if (view != root) {
+        CGRect f = [view convertRect:view.bounds toView:root];
+        CGFloat endY = f.origin.y + f.size.height;
+        BOOL isBottomAnchored = (f.origin.y >= sh * 0.55 && f.size.height < sh * 0.45 && endY >= sh - 95.0);
+        if (isBottomAnchored) {
+            if (CGAffineTransformIsIdentity(view.transform)) {
+                view.transform = CGAffineTransformMakeTranslation(0.0, -delta);
+            }
+            return;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        DLG_ShiftBottomSubtree(sub, root, sh, delta, depth + 1);
+    }
+}
 
-static double DLG_LiveBottomBarOffset(UIViewController *vc) {
-    if (!vc || !vc.view) return 83.0;
+static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
+    if (!view || depth > 8) return;
+    if (!CGAffineTransformIsIdentity(view.transform)) {
+        view.transform = CGAffineTransformIdentity;
+    }
+    for (UIView *sub in view.subviews) {
+        DLG_ResetTransformSubtree(sub, depth + 1);
+    }
+}
+
+static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
+    if (!vc || !vc.view) return;
+    if (!DLG_IsEnabled()) {
+        DLG_ResetTransformSubtree(vc.view, 0);
+        return;
+    }
     CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
-    if (delta >= 45.0 && delta <= 105.0) return (double)delta;
-    return 83.0;
-}
-
-static void hook_liveSetBottomContainerOffset(UIViewController *self, SEL _cmd, double offset) {
-    objc_setAssociatedObject(self, &kDLGLiveOrigOffsetKey, @(offset), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    double target = offset;
-    if (DLG_IsEnabled()) {
-        double minBar = DLG_LiveBottomBarOffset(self);
-        if (target < minBar) target = minBar;
-    }
-    objc_setAssociatedObject(self, &kDLGLiveAppliedOffsetKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (gOrigLiveSetBottomOffset) {
-        gOrigLiveSetBottomOffset(self, _cmd, target);
-    }
-}
-
-static void DLG_SyncLivePreStreamBottomOffset(UIViewController *vc) {
-    if (!vc || !vc.view || !gOrigLiveSetBottomOffset) return;
-    NSNumber *origNum = objc_getAssociatedObject(vc, &kDLGLiveOrigOffsetKey);
-    NSNumber *appliedNum = objc_getAssociatedObject(vc, &kDLGLiveAppliedOffsetKey);
-    double orig = origNum ? origNum.doubleValue : 0.0;
-    double desired = orig;
-    if (DLG_IsEnabled()) {
-        double minBar = DLG_LiveBottomBarOffset(vc);
-        if (desired < minBar) desired = minBar;
-    }
-    if (!appliedNum || fabs(appliedNum.doubleValue - desired) > 0.5) {
-        objc_setAssociatedObject(vc, &kDLGLiveAppliedOffsetKey, @(desired), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        gOrigLiveSetBottomOffset(vc, @selector(setBottomContainerOffset:), desired);
+    if (delta < 45.0 || delta > 105.0) delta = 83.0;
+    CGFloat sh = vc.view.bounds.size.height;
+    if (sh >= 700.0) {
+        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, delta, 0);
     }
 }
 
@@ -1208,7 +1220,12 @@ static void hook_livePreStreamViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigLivePreStreamViewDidLayout) {
         gOrigLivePreStreamViewDidLayout(self, _cmd);
     }
-    DLG_SyncLivePreStreamBottomOffset(self);
+    DLG_ApplyLivePreStreamShift(self);
+    __weak UIViewController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        DLG_ApplyLivePreStreamShift(weakSelf);
+    });
 }
 
 static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
@@ -1216,11 +1233,31 @@ static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
         gOrigMallViewDidLayout(self, _cmd);
     }
     if (!DLG_IsEnabled() || !self.view) return;
+    if (self.additionalSafeAreaInsets.bottom > 0.5) {
+        UIEdgeInsets cur = self.additionalSafeAreaInsets;
+        cur.bottom = 0.0;
+        self.additionalSafeAreaInsets = cur;
+    }
     if (![self.view.backgroundColor isEqual:[UIColor whiteColor]]) {
         self.view.backgroundColor = [UIColor whiteColor];
     }
     if (self.view.layer.backgroundColor != NULL) {
         self.view.layer.backgroundColor = [UIColor whiteColor].CGColor;
+    }
+    CGFloat sh = self.view.bounds.size.height;
+    CGFloat sw = self.view.bounds.size.width;
+    if (sh >= 700.0 && sw >= 300.0) {
+        for (UIView *sub in self.view.subviews) {
+            CGRect f = sub.frame;
+            if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0) {
+                CGFloat diff = sh - f.size.height;
+                if (diff >= 45.0 && diff <= 105.0) {
+                    f.size.height = sh;
+                    sub.frame = f;
+                    [sub setNeedsLayout];
+                }
+            }
+        }
     }
 }
 
@@ -1382,13 +1419,6 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origLive = NULL;
         if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
             gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
-        }
-        SEL setOffsetSel = NSSelectorFromString(@"setBottomContainerOffset:");
-        if (class_getInstanceMethod(livePreCls, setOffsetSel)) {
-            IMP origOffset = NULL;
-            if (DLG_SwizzleInstanceMethod(livePreCls, setOffsetSel, (IMP)hook_liveSetBottomContainerOffset, &origOffset)) {
-                gOrigLiveSetBottomOffset = (void (*)(UIViewController *, SEL, double))origOffset;
-            }
         }
     }
 
