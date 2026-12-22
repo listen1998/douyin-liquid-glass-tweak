@@ -95,12 +95,21 @@ static NSString *DLG_DescribeSystemAndPlist(UIWindow *window) {
 
 static NSString *DLG_DescribeControlActions(UIControl *ctrl) {
     NSMutableArray<NSString *> *items = [NSMutableArray array];
-    UIControlEvents events = ctrl.allControlEvents;
+    const UIControlEvents checks[] = {
+        UIControlEventTouchDown,
+        UIControlEventTouchUpInside,
+        UIControlEventTouchUpOutside,
+        UIControlEventPrimaryActionTriggered,
+        UIControlEventValueChanged,
+    };
+    const char *names[] = { "down", "upIn", "upOut", "primary", "val" };
     for (id target in ctrl.allTargets) {
-        NSArray<NSString *> *acts = [ctrl actionsForTarget:target forControlEvent:events];
-        for (NSString *act in acts) {
-            if (items.count >= 4) break;
-            [items addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([target class]), act]];
+        for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+            NSArray<NSString *> *acts = [ctrl actionsForTarget:target forControlEvent:checks[i]];
+            for (NSString *act in acts) {
+                if (items.count >= 6) break;
+                [items addObject:[NSString stringWithFormat:@"%s:%@.%@", names[i], NSStringFromClass([target class]), act]];
+            }
         }
     }
     return items.count > 0 ? [NSString stringWithFormat:@" acts=[%@]", [items componentsJoinedByString:@","]] : @"";
@@ -321,7 +330,7 @@ static NSArray<UIView *> *DLG_ScanBottomBarCandidates(UIWindow *window) {
         [queue removeObjectAtIndex:0];
         visited++;
 
-        if (v.hidden || v.alpha <= 0.01) continue;
+        if (v.hidden || v.alpha <= 0.01 || v.tag == DLGNativeTabBarTag) continue;
         CGRect f = [v convertRect:v.bounds toView:window];
         NSString *clsName = NSStringFromClass([v class]);
         NSString *low = clsName.lowercaseString;
@@ -388,6 +397,59 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
     }
 
     if (targetView) {
+        [lines addObject:@""];
+        if ([NSStringFromClass([targetView class]) isEqualToString:@"AWENormalModeTabBar"]) {
+            UIViewController *owner = DLG_OwningVC(targetView);
+            if ([owner isKindOfClass:[UITabBarController class]]) {
+                UITabBarController *tbc = (UITabBarController *)owner;
+                [lines addObject:[NSString stringWithFormat:@"=== TBC 状态 ===\nselectedIndex=%lu viewControllers=%lu",
+                                  (unsigned long)tbc.selectedIndex,
+                                  (unsigned long)tbc.viewControllers.count]];
+            }
+            @try {
+                id prog = [targetView valueForKey:@"awe_lightModeProgress"];
+                id del = [targetView valueForKey:@"tabBarDelegate"];
+                id btns = [targetView valueForKey:@"tabBarButtons"];
+                [lines addObject:[NSString stringWithFormat:@"lightModeProgress=%@ tabBarDelegate=%@ tabBarButtons=%lu",
+                                  prog ?: @"nil",
+                                  del ? NSStringFromClass([del class]) : @"nil",
+                                  [btns isKindOfClass:[NSArray class]] ? (unsigned long)[btns count] : 0]];
+            } @catch (NSException * __unused ex) {
+            }
+        }
+
+        // 列出所有可见的底部全宽叠层（快速定位首页/朋友下残留的背景条）
+        CGFloat sw = window.bounds.size.width;
+        CGFloat sh = window.bounds.size.height;
+        NSMutableArray<NSString *> *overlays = [NSMutableArray array];
+        NSMutableArray<UIView *> *oq = [NSMutableArray arrayWithObject:window];
+        NSUInteger visited = 0;
+        while (oq.count > 0 && visited < 1800 && overlays.count < 20) {
+            UIView *v = oq.firstObject;
+            [oq removeObjectAtIndex:0];
+            visited++;
+            if (v.hidden || v.alpha <= 0.05 || v.tag == DLGNativeTabBarTag) continue;
+            if (v != window) {
+                CGRect f = [v convertRect:v.bounds toView:window];
+                BOOL wide = (f.size.width >= sw * 0.85);
+                BOOL bottomBand = (f.origin.y >= sh - 135.0 && f.size.height >= 24.0 && f.size.height <= 140.0);
+                if (wide && bottomBand) {
+                    NSString *bg = DLG_DescribeColor(v.backgroundColor);
+                    NSString *extra = [v isKindOfClass:[UIVisualEffectView class]] ? @" [Blur]" :
+                                      ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image ? @" [Img]" : @"");
+                    [overlays addObject:[NSString stringWithFormat:@"  %@%@ (y=%.0f h=%.0f) bg=%@ opq=%d a=%.2f sup=%@",
+                                         NSStringFromClass([v class]), extra, f.origin.y, f.size.height, bg,
+                                         v.opaque ? 1 : 0, v.alpha,
+                                         v.superview ? NSStringFromClass([v.superview class]) : @"nil"]];
+                }
+            }
+            [oq addObjectsFromArray:v.subviews];
+        }
+        if (overlays.count > 0) {
+            [lines addObject:@"\n=== 可见底部全宽叠层 ==="];
+            [lines addObjectsFromArray:overlays];
+        }
+
         [lines addObject:@""];
         DLG_AppendAncestorsAndSiblings(targetView, window, lines);
         [lines addObject:@"=== 目标视图树 ==="];

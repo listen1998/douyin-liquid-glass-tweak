@@ -6,15 +6,17 @@
 NSString * const DLGConfigEnabledKey   = @"com.dlg.enabled";
 NSString * const DLGConfigThemeModeKey = @"com.dlg.themeMode";
 
-static const void *kDLGNativeTabBarKey  = &kDLGNativeTabBarKey;
-static const void *kDLGNativeDelegateKey = &kDLGNativeDelegateKey;
-static const void *kDLGSavedStateKey    = &kDLGSavedStateKey;
-static const void *kDLGLastNormalIdxKey = &kDLGLastNormalIdxKey;
-static const void *kDLGInitSyncDoneKey  = &kDLGInitSyncDoneKey;
+static const void *kDLGNativeTabBarKey    = &kDLGNativeTabBarKey;
+static const void *kDLGNativeDelegateKey  = &kDLGNativeDelegateKey;
+static const void *kDLGSavedStateKey      = &kDLGSavedStateKey;
+static const void *kDLGLastNormalIdxKey   = &kDLGLastNormalIdxKey;
+static const void *kDLGLastObservedVCKey  = &kDLGLastObservedVCKey;
+static const void *kDLGInitSyncDoneKey    = &kDLGInitSyncDoneKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
+static void (*gOrigSetBgImagesHidden)(UIView *, SEL, BOOL) = NULL;
 
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
@@ -75,9 +77,8 @@ static void DLG_RestoreViewStates(UIView *hostBar) {
     }
     objc_setAssociatedObject(hostBar, kDLGSavedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
-    if ([hostBar respondsToSelector:bgHiddenSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(hostBar, bgHiddenSel, NO);
+    if (gOrigSetBgImagesHidden) {
+        gOrigSetBgImagesHidden(hostBar, NSSelectorFromString(@"setBackgroundImagesHidden:"), NO);
     }
 }
 
@@ -91,35 +92,124 @@ static void DLG_RemoveAdapterFromBar(UIView *bar) {
     DLG_RestoreViewStates(bar);
 }
 
+static void DLG_ForceHideBackdropView(UIView *hostBar, UIView *target) {
+    if (!target || target == hostBar || target.tag == DLGNativeTabBarTag) return;
+    DLG_SaveViewState(hostBar, target);
+    target.opaque = NO;
+    target.backgroundColor = [UIColor clearColor];
+    target.layer.backgroundColor = NULL;
+    target.hidden = YES;
+    target.alpha = 0.0;
+    target.userInteractionEnabled = NO;
+}
+
+static void DLG_NeutralizeExternalBackdrops(UIView *bar) {
+    UIView *parent = bar.superview;
+    if (!parent) return;
+
+    Class fakeCls = NSClassFromString(@"AWEFakeTabBar");
+    Class wrapperCls = NSClassFromString(@"UIKit._UITabBarContainerWrapperView")
+                    ?: NSClassFromString(@"_UITabBarContainerWrapperView");
+
+    // 1. 清理同级中可能垫在 AWENormalModeTabBar 下方的 AWEFakeTabBar 和系统容器包装视图背景
+    for (UIView *sib in parent.subviews) {
+        if (sib == bar || sib.tag == DLGNativeTabBarTag) continue;
+        if (fakeCls && [sib isKindOfClass:fakeCls]) {
+            DLG_ForceHideBackdropView(bar, sib);
+            continue;
+        }
+        NSString *clsName = NSStringFromClass([sib class]);
+        if ((wrapperCls && [sib isKindOfClass:wrapperCls]) ||
+            [clsName containsString:@"_UITabBarContainerWrapperView"]) {
+            DLG_SaveViewState(bar, sib);
+            sib.opaque = NO;
+            sib.backgroundColor = [UIColor clearColor];
+            sib.layer.backgroundColor = NULL;
+            // 仅隐藏不含交互控件且覆盖底部区域的纯背景子视图
+            for (UIView *csub in sib.subviews) {
+                NSString *cName = NSStringFromClass([csub class]);
+                if ([cName containsString:@"Background"] || [cName containsString:@"Backdrop"]) {
+                    DLG_ForceHideBackdropView(bar, csub);
+                }
+            }
+        }
+    }
+
+    // 2. 在 window 范围内查找可能独立挂载的 AWEFakeTabBar（仅隐藏与底栏位置重合的实例）
+    UIWindow *win = bar.window;
+    if (win && fakeCls) {
+        CGRect barInWin = [bar convertRect:bar.bounds toView:win];
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:parent];
+        NSUInteger visited = 0;
+        while (q.count > 0 && visited < 250) {
+            UIView *v = q.firstObject;
+            [q removeObjectAtIndex:0];
+            visited++;
+            if (v == bar || v.tag == DLGNativeTabBarTag || v.hidden) continue;
+            if ([v isKindOfClass:fakeCls]) {
+                CGRect vf = [v convertRect:v.bounds toView:win];
+                if (CGRectIntersectsRect(vf, barInWin)) {
+                    DLG_ForceHideBackdropView(bar, v);
+                }
+                continue;
+            }
+            if (v.subviews.count > 0 && v.subviews.count <= 16) {
+                [q addObjectsFromArray:v.subviews];
+            }
+        }
+    }
+}
+
 static void DLG_HideOriginalSubviews(UIView *bar) {
     DLG_SaveViewState(bar, bar);
     bar.opaque = NO;
-    bar.backgroundColor = nil;
+    bar.backgroundColor = [UIColor clearColor];
     bar.layer.backgroundColor = NULL;
     bar.clipsToBounds = NO;
 
-    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
-    if ([bar respondsToSelector:bgHiddenSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(bar, bgHiddenSel, YES);
+    // 清理 AWENormalModeTabBar 自身（UITabBar 子类）可能绘制的默认背景/分割线
+    if ([bar isKindOfClass:[UITabBar class]]) {
+        UITabBar *hostTB = (UITabBar *)bar;
+        hostTB.barTintColor = nil;
+        hostTB.backgroundImage = [[UIImage alloc] init];
+        hostTB.shadowImage = [[UIImage alloc] init];
+        UITabBarAppearance *clearApp = [[UITabBarAppearance alloc] init];
+        [clearApp configureWithTransparentBackground];
+        hostTB.standardAppearance = clearApp;
+        hostTB.scrollEdgeAppearance = clearApp;
     }
 
+    if (gOrigSetBgImagesHidden) {
+        gOrigSetBgImagesHidden(bar, NSSelectorFromString(@"setBackgroundImagesHidden:"), YES);
+    }
+
+    // 显式隐藏宿主属性里的深浅色背景图和皮肤容器
+    NSArray<NSString *> *bgKeys = @[@"darkBackgroundImageView", @"lightBackgroundImageView", @"skinContainerView"];
+    for (NSString *key in bgKeys) {
+        @try {
+            if ([bar respondsToSelector:NSSelectorFromString(key)]) {
+                id obj = [bar valueForKey:key];
+                if ([obj isKindOfClass:[UIView class]]) {
+                    DLG_ForceHideBackdropView(bar, (UIView *)obj);
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+
+    // 隐藏所有原生子视图（白底 UIView、空 _UITabBarItemPlatterView、皮肤容器、5 个旧按钮等），只保留我们的 nativeBar
     for (UIView *sub in bar.subviews) {
         if (sub.tag == DLGNativeTabBarTag) continue;
-        DLG_SaveViewState(bar, sub);
-        sub.opaque = NO;
-        sub.backgroundColor = [UIColor clearColor];
-        sub.layer.backgroundColor = NULL;
-        sub.hidden = YES;
-        sub.alpha = 0.0;
-        sub.userInteractionEnabled = NO;
+        DLG_ForceHideBackdropView(bar, sub);
     }
+
+    DLG_NeutralizeExternalBackdrops(bar);
 }
 
 static NSArray<UIView *> *DLG_OrderedTabButtons(UIView *bar) {
     Class genCls = NSClassFromString(@"AWENormalModeTabBarGeneralButton");
     Class plusCls = NSClassFromString(@"AWENormalModeTabBarGeneralPlusButton");
 
-    // 优先读取宿主自带的 tabBarButtons 属性（顺序最权威）
     @try {
         SEL sel = NSSelectorFromString(@"tabBarButtons");
         if ([bar respondsToSelector:sel]) {
@@ -137,7 +227,6 @@ static NSArray<UIView *> *DLG_OrderedTabButtons(UIView *bar) {
     } @catch (NSException * __unused ex) {
     }
 
-    // 兜底：按 x 坐标排序扫描直接子视图中的按钮
     NSMutableArray<UIView *> *found = [NSMutableArray array];
     for (UIView *sub in bar.subviews) {
         if ((genCls && [sub isKindOfClass:genCls]) ||
@@ -237,8 +326,8 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
 
 static BOOL DLG_ResolveIsLightMode(UIView *bar, double progressOverride) {
     NSInteger modeOverride = DLG_ThemeModeOverride();
-    if (modeOverride == 1) return NO;  // 强制深色
-    if (modeOverride == 2) return YES; // 强制浅色
+    if (modeOverride == 1) return NO;
+    if (modeOverride == 2) return YES;
 
     double progress = progressOverride;
     if (progress < 0.0) {
@@ -270,14 +359,82 @@ static void DLG_ApplyThemeToNativeTabBar(UIView *hostBar, UITabBar *nativeBar, d
     }
 }
 
+static BOOL DLG_InvokeControlEventIfPresent(UIControl *ctrl, UIControlEvents event) {
+    BOOL fired = NO;
+    for (id target in ctrl.allTargets) {
+        NSArray<NSString *> *actions = [ctrl actionsForTarget:target forControlEvent:event];
+        for (NSString *actName in actions) {
+            SEL sel = NSSelectorFromString(actName);
+            if (sel && [target respondsToSelector:sel]) {
+                NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+                if (!sig) continue;
+                if (sig.numberOfArguments == 2) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, sel);
+                    fired = YES;
+                } else if (sig.numberOfArguments >= 3) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, ctrl);
+                    fired = YES;
+                }
+            }
+        }
+    }
+    return fired;
+}
+
+static void DLG_InvokeNonAnalyticsGestures(UIView *btn) {
+    for (UIGestureRecognizer *gr in btn.gestureRecognizers) {
+        if (![gr isKindOfClass:[UITapGestureRecognizer class]]) continue;
+        @try {
+            Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+            if (!targetsIvar) continue;
+            id targets = object_getIvar(gr, targetsIvar);
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            for (id container in (NSArray *)targets) {
+                Ivar tIvar = class_getInstanceVariable([container class], "_target");
+                Ivar aIvar = class_getInstanceVariable([container class], "_action");
+                if (!tIvar || !aIvar) continue;
+                id target = object_getIvar(container, tIvar);
+                ptrdiff_t offset = ivar_getOffset(aIvar);
+                SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
+                if (!target || !action) continue;
+                NSString *tName = NSStringFromClass([target class]);
+                NSString *aName = NSStringFromSelector(action);
+                // 跳过埋点/悬停/系统选择手势
+                if ([tName hasPrefix:@"BST"] ||
+                    [aName containsString:@"UITracker"] ||
+                    [tName containsString:@"Pointer"] ||
+                    [tName containsString:@"_UISelectionInteraction"]) {
+                    continue;
+                }
+                if ([target respondsToSelector:action]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                }
+            }
+        } @catch (NSException * __unused ex) {
+        }
+    }
+}
+
+static NSInteger DLG_MappedVCIndexForButton(UITabBarController *tbc, NSArray<UIView *> *buttons, NSInteger tappedIdx) {
+    if (!tbc || tbc.viewControllers.count == 0) return NSNotFound;
+    if (tbc.viewControllers.count == buttons.count) return tappedIdx;
+
+    NSInteger nonPlusOrdinal = 0;
+    for (NSInteger i = 0; i < tappedIdx && i < (NSInteger)buttons.count; i++) {
+        if (!DLG_IsPlusButton(buttons[i])) nonPlusOrdinal++;
+    }
+    if (nonPlusOrdinal >= 0 && nonPlusOrdinal < (NSInteger)tbc.viewControllers.count) {
+        return nonPlusOrdinal;
+    }
+    return NSNotFound;
+}
+
 static void DLG_TriggerDouyinButton(UIView *hostBar, UIView *btn, NSArray<UIView *> *buttons, NSInteger tappedIdx) {
     if (DLG_IsPlusButton(btn)) {
         if ([btn isKindOfClass:[UIControl class]]) {
             UIControl *ctrl = (UIControl *)btn;
-            if (ctrl.allTargets.count > 0) {
-                [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-                return;
-            }
+            if (DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchUpInside)) return;
+            if (DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchDown)) return;
         }
         SEL clickSel = NSSelectorFromString(@"buttonClicked");
         if ([btn respondsToSelector:clickSel]) {
@@ -286,26 +443,35 @@ static void DLG_TriggerDouyinButton(UIView *hostBar, UIView *btn, NSArray<UIView
         return;
     }
 
-    // 先尝试标准 UIControl 事件
     UITabBarController *tbc = DLG_FindOwningTabBarController(hostBar);
-    NSUInteger prevSelected = tbc ? tbc.selectedIndex : NSNotFound;
+    NSUInteger prevVCIdx = tbc ? tbc.selectedIndex : NSNotFound;
 
+    // 1. 按优先级尝试 UIControl 的实际单事件目标（避免 allControlEvents 组合掩码导致 actionsForTarget 返回空）
     if ([btn isKindOfClass:[UIControl class]]) {
         UIControl *ctrl = (UIControl *)btn;
-        if (ctrl.allTargets.count > 0) {
-            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+        BOOL firedUp = DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchUpInside);
+        if (!firedUp || (tbc && tbc.selectedIndex == prevVCIdx)) {
+            DLG_InvokeControlEventIfPresent(ctrl, UIControlEventTouchDown);
+        }
+        if (tbc && tbc.selectedIndex != prevVCIdx) {
+            objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
         }
     }
 
-    // 若宿主靠 GestureRecognizer 处理点击导致 UIControl 事件未切页，直接回退到 UITabBarController.selectedIndex
-    if (tbc && tbc.selectedIndex == prevSelected && tbc.viewControllers.count > 0) {
-        NSInteger nonPlusOrdinal = 0;
-        for (NSInteger i = 0; i < tappedIdx && i < (NSInteger)buttons.count; i++) {
-            if (!DLG_IsPlusButton(buttons[i])) nonPlusOrdinal++;
-        }
-        NSInteger targetVCIdx = (tbc.viewControllers.count == buttons.count) ? tappedIdx : nonPlusOrdinal;
-        if (targetVCIdx >= 0 && targetVCIdx < (NSInteger)tbc.viewControllers.count) {
+    // 2. 尝试非埋点的 UITapGestureRecognizer
+    DLG_InvokeNonAnalyticsGestures(btn);
+    if (tbc && tbc.selectedIndex != prevVCIdx) {
+        objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+
+    // 3. 兜底：直接通过 AWENormalModeTabBarController 切换 selectedIndex（并记录最新值防止被同步回弹）
+    if (tbc) {
+        NSInteger targetVCIdx = DLG_MappedVCIndexForButton(tbc, buttons, tappedIdx);
+        if (targetVCIdx != NSNotFound && targetVCIdx >= 0 && targetVCIdx < (NSInteger)tbc.viewControllers.count) {
             tbc.selectedIndex = (NSUInteger)targetVCIdx;
+            objc_setAssociatedObject(hostBar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
 }
@@ -355,7 +521,6 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 
     UIView *targetBtn = buttons[idx];
     if (DLG_IsPlusButton(targetBtn)) {
-        // 中间 + 拍摄按钮点击后立即弹回上一个正常 Tab，不保持选中态
         NSNumber *lastIdx = objc_getAssociatedObject(hostBar, kDLGLastNormalIdxKey);
         NSInteger restore = lastIdx ? [lastIdx integerValue] : 0;
         if (restore >= 0 && restore < (NSInteger)tabBar.items.count) {
@@ -459,6 +624,9 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             nativeBar.selectedItem = items[syncedBtnIdx];
             objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        if (tbc) {
+            objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         return;
     }
 
@@ -480,12 +648,19 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
     }
 
-    if (tbc && syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)nativeBar.items.count &&
-        !DLG_IsPlusButton(buttons[syncedBtnIdx])) {
-        UITabBarItem *targetItem = nativeBar.items[syncedBtnIdx];
-        if (nativeBar.selectedItem != targetItem) {
-            nativeBar.selectedItem = targetItem;
-            objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // 仅当宿主 tbc.selectedIndex 相对上次观测值真正变化时才反向同步，避免把用户刚点击的 Tab 错误拉回 index 0
+    if (tbc) {
+        NSNumber *lastObs = objc_getAssociatedObject(bar, kDLGLastObservedVCKey);
+        if (!lastObs || [lastObs unsignedIntegerValue] != tbc.selectedIndex) {
+            objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)nativeBar.items.count &&
+                !DLG_IsPlusButton(buttons[syncedBtnIdx])) {
+                UITabBarItem *targetItem = nativeBar.items[syncedBtnIdx];
+                if (nativeBar.selectedItem != targetItem) {
+                    nativeBar.selectedItem = targetItem;
+                    objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
         }
     }
 }
@@ -495,6 +670,12 @@ static void hook_layoutSubviews(UIView *self, SEL _cmd) {
         gOrigLayoutSubviews(self, _cmd);
     }
     DLG_ApplyAdapterToBar(self);
+}
+
+static void hook_setBackgroundImagesHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (gOrigSetBgImagesHidden) {
+        gOrigSetBgImagesHidden(self, _cmd, DLG_IsEnabled() ? YES : hidden);
+    }
 }
 
 static void hook_switchToLightModeDouble(UIView *self, SEL _cmd, double progress, id businessID) {
@@ -526,6 +707,14 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     IMP origLayout = NULL;
     if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
+    }
+
+    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
+    if (class_getInstanceMethod(barCls, bgHiddenSel)) {
+        IMP origBg = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, bgHiddenSel, (IMP)hook_setBackgroundImagesHidden, &origBg)) {
+            gOrigSetBgImagesHidden = (void (*)(UIView *, SEL, BOOL))origBg;
+        }
     }
 
     SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");
