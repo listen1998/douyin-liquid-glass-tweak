@@ -16,7 +16,7 @@ static const void *kDLGInitSyncDoneKey    = &kDLGInitSyncDoneKey;
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigSwitchLightModeDouble)(UIView *, SEL, double, id) = NULL;
 static void (*gOrigSwitchLightModeFloat)(UIView *, SEL, float, id) = NULL;
-static void (*gOrigSetBgImagesHidden)(UIView *, SEL, BOOL) = NULL;
+static BOOL gInAdapterLayout = NO;
 
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
@@ -77,8 +77,9 @@ static void DLG_RestoreViewStates(UIView *hostBar) {
     }
     objc_setAssociatedObject(hostBar, kDLGSavedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    if (gOrigSetBgImagesHidden) {
-        gOrigSetBgImagesHidden(hostBar, NSSelectorFromString(@"setBackgroundImagesHidden:"), NO);
+    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
+    if ([hostBar respondsToSelector:bgHiddenSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(hostBar, bgHiddenSel, NO);
     }
 }
 
@@ -92,15 +93,23 @@ static void DLG_RemoveAdapterFromBar(UIView *bar) {
     DLG_RestoreViewStates(bar);
 }
 
+static BOOL DLG_ColorIsClear(UIColor *color) {
+    if (!color) return YES;
+    CGFloat a = 0.0;
+    if ([color getRed:NULL green:NULL blue:NULL alpha:&a]) return a <= 0.001;
+    if ([color getWhite:NULL alpha:&a]) return a <= 0.001;
+    return [color isEqual:[UIColor clearColor]];
+}
+
 static void DLG_ForceHideBackdropView(UIView *hostBar, UIView *target) {
     if (!target || target == hostBar || target.tag == DLGNativeTabBarTag) return;
     DLG_SaveViewState(hostBar, target);
-    target.opaque = NO;
-    target.backgroundColor = [UIColor clearColor];
-    target.layer.backgroundColor = NULL;
-    target.hidden = YES;
-    target.alpha = 0.0;
-    target.userInteractionEnabled = NO;
+    if (target.opaque) target.opaque = NO;
+    if (!DLG_ColorIsClear(target.backgroundColor)) target.backgroundColor = [UIColor clearColor];
+    if (target.layer.backgroundColor != NULL) target.layer.backgroundColor = NULL;
+    if (!target.hidden) target.hidden = YES;
+    if (target.alpha > 0.001) target.alpha = 0.0;
+    if (target.userInteractionEnabled) target.userInteractionEnabled = NO;
 }
 
 static void DLG_NeutralizeExternalBackdrops(UIView *bar) {
@@ -108,93 +117,27 @@ static void DLG_NeutralizeExternalBackdrops(UIView *bar) {
     if (!parent) return;
 
     Class fakeCls = NSClassFromString(@"AWEFakeTabBar");
-    Class wrapperCls = NSClassFromString(@"UIKit._UITabBarContainerWrapperView")
-                    ?: NSClassFromString(@"_UITabBarContainerWrapperView");
+    if (!fakeCls) return;
 
-    // 1. 清理同级中可能垫在 AWENormalModeTabBar 下方的 AWEFakeTabBar 和系统容器包装视图背景
+    // 仅检查直接同级视图里的 AWEFakeTabBar，避免在 layoutSubviews 中遍历整棵视图树或修改系统内部包装容器
     for (UIView *sib in parent.subviews) {
         if (sib == bar || sib.tag == DLGNativeTabBarTag) continue;
-        if (fakeCls && [sib isKindOfClass:fakeCls]) {
+        if ([sib isKindOfClass:fakeCls]) {
             DLG_ForceHideBackdropView(bar, sib);
-            continue;
-        }
-        NSString *clsName = NSStringFromClass([sib class]);
-        if ((wrapperCls && [sib isKindOfClass:wrapperCls]) ||
-            [clsName containsString:@"_UITabBarContainerWrapperView"]) {
-            DLG_SaveViewState(bar, sib);
-            sib.opaque = NO;
-            sib.backgroundColor = [UIColor clearColor];
-            sib.layer.backgroundColor = NULL;
-            // 仅隐藏不含交互控件且覆盖底部区域的纯背景子视图
-            for (UIView *csub in sib.subviews) {
-                NSString *cName = NSStringFromClass([csub class]);
-                if ([cName containsString:@"Background"] || [cName containsString:@"Backdrop"]) {
-                    DLG_ForceHideBackdropView(bar, csub);
-                }
-            }
-        }
-    }
-
-    // 2. 在 window 范围内查找可能独立挂载的 AWEFakeTabBar（仅隐藏与底栏位置重合的实例）
-    UIWindow *win = bar.window;
-    if (win && fakeCls) {
-        CGRect barInWin = [bar convertRect:bar.bounds toView:win];
-        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:parent];
-        NSUInteger visited = 0;
-        while (q.count > 0 && visited < 250) {
-            UIView *v = q.firstObject;
-            [q removeObjectAtIndex:0];
-            visited++;
-            if (v == bar || v.tag == DLGNativeTabBarTag || v.hidden) continue;
-            if ([v isKindOfClass:fakeCls]) {
-                CGRect vf = [v convertRect:v.bounds toView:win];
-                if (CGRectIntersectsRect(vf, barInWin)) {
-                    DLG_ForceHideBackdropView(bar, v);
-                }
-                continue;
-            }
-            if (v.subviews.count > 0 && v.subviews.count <= 16) {
-                [q addObjectsFromArray:v.subviews];
-            }
         }
     }
 }
 
 static void DLG_HideOriginalSubviews(UIView *bar) {
     DLG_SaveViewState(bar, bar);
-    bar.opaque = NO;
-    bar.backgroundColor = [UIColor clearColor];
-    bar.layer.backgroundColor = NULL;
-    bar.clipsToBounds = NO;
+    if (bar.opaque) bar.opaque = NO;
+    if (!DLG_ColorIsClear(bar.backgroundColor)) bar.backgroundColor = [UIColor clearColor];
+    if (bar.layer.backgroundColor != NULL) bar.layer.backgroundColor = NULL;
+    if (bar.clipsToBounds) bar.clipsToBounds = NO;
 
-    // 清理 AWENormalModeTabBar 自身（UITabBar 子类）可能绘制的默认背景/分割线
-    if ([bar isKindOfClass:[UITabBar class]]) {
-        UITabBar *hostTB = (UITabBar *)bar;
-        hostTB.barTintColor = nil;
-        hostTB.backgroundImage = [[UIImage alloc] init];
-        hostTB.shadowImage = [[UIImage alloc] init];
-        UITabBarAppearance *clearApp = [[UITabBarAppearance alloc] init];
-        [clearApp configureWithTransparentBackground];
-        hostTB.standardAppearance = clearApp;
-        hostTB.scrollEdgeAppearance = clearApp;
-    }
-
-    if (gOrigSetBgImagesHidden) {
-        gOrigSetBgImagesHidden(bar, NSSelectorFromString(@"setBackgroundImagesHidden:"), YES);
-    }
-
-    // 显式隐藏宿主属性里的深浅色背景图和皮肤容器
-    NSArray<NSString *> *bgKeys = @[@"darkBackgroundImageView", @"lightBackgroundImageView", @"skinContainerView"];
-    for (NSString *key in bgKeys) {
-        @try {
-            if ([bar respondsToSelector:NSSelectorFromString(key)]) {
-                id obj = [bar valueForKey:key];
-                if ([obj isKindOfClass:[UIView class]]) {
-                    DLG_ForceHideBackdropView(bar, (UIView *)obj);
-                }
-            }
-        } @catch (NSException * __unused ex) {
-        }
+    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
+    if ([bar respondsToSelector:bgHiddenSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bar, bgHiddenSel, YES);
     }
 
     // 隐藏所有原生子视图（白底 UIView、空 _UITabBarItemPlatterView、皮肤容器、5 个旧按钮等），只保留我们的 nativeBar
@@ -348,35 +291,46 @@ static BOOL DLG_ResolveIsLightMode(UIView *bar, double progressOverride) {
 
 static void DLG_ApplyThemeToNativeTabBar(UIView *hostBar, UITabBar *nativeBar, double progressOverride) {
     BOOL isLight = DLG_ResolveIsLightMode(hostBar, progressOverride);
-    if (isLight) {
-        nativeBar.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-        nativeBar.tintColor = [UIColor blackColor];
-        nativeBar.unselectedItemTintColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
-    } else {
-        nativeBar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-        nativeBar.tintColor = [UIColor whiteColor];
-        nativeBar.unselectedItemTintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.68];
+    UIUserInterfaceStyle targetStyle = isLight ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
+    UIColor *targetTint = isLight ? [UIColor blackColor] : [UIColor whiteColor];
+    UIColor *targetUnselected = isLight
+        ? [[UIColor blackColor] colorWithAlphaComponent:0.55]
+        : [[UIColor whiteColor] colorWithAlphaComponent:0.68];
+
+    if (nativeBar.overrideUserInterfaceStyle != targetStyle) {
+        nativeBar.overrideUserInterfaceStyle = targetStyle;
+    }
+    if (![nativeBar.tintColor isEqual:targetTint]) {
+        nativeBar.tintColor = targetTint;
+    }
+    if (![nativeBar.unselectedItemTintColor isEqual:targetUnselected]) {
+        nativeBar.unselectedItemTintColor = targetUnselected;
     }
 }
 
 static BOOL DLG_InvokeControlEventIfPresent(UIControl *ctrl, UIControlEvents event) {
     BOOL fired = NO;
-    for (id target in ctrl.allTargets) {
-        NSArray<NSString *> *actions = [ctrl actionsForTarget:target forControlEvent:event];
-        for (NSString *actName in actions) {
-            SEL sel = NSSelectorFromString(actName);
-            if (sel && [target respondsToSelector:sel]) {
+    @try {
+        for (id target in ctrl.allTargets) {
+            NSArray<NSString *> *actions = [ctrl actionsForTarget:target forControlEvent:event];
+            for (NSString *actName in actions) {
+                SEL sel = NSSelectorFromString(actName);
+                if (!sel || ![target respondsToSelector:sel]) continue;
                 NSMethodSignature *sig = [target methodSignatureForSelector:sel];
                 if (!sig) continue;
                 if (sig.numberOfArguments == 2) {
                     ((void (*)(id, SEL))objc_msgSend)(target, sel);
                     fired = YES;
-                } else if (sig.numberOfArguments >= 3) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, ctrl);
-                    fired = YES;
+                } else if (sig.numberOfArguments == 3) {
+                    const char *argType = [sig getArgumentTypeAtIndex:2];
+                    if (argType && argType[0] == '@') {
+                        ((void (*)(id, SEL, id))objc_msgSend)(target, sel, ctrl);
+                        fired = YES;
+                    }
                 }
             }
         }
+    } @catch (NSException * __unused ex) {
     }
     return fired;
 }
@@ -393,6 +347,8 @@ static void DLG_InvokeNonAnalyticsGestures(UIView *btn) {
                 Ivar tIvar = class_getInstanceVariable([container class], "_target");
                 Ivar aIvar = class_getInstanceVariable([container class], "_action");
                 if (!tIvar || !aIvar) continue;
+                const char *aEnc = ivar_getTypeEncoding(aIvar);
+                if (!aEnc || aEnc[0] != ':') continue;
                 id target = object_getIvar(container, tIvar);
                 ptrdiff_t offset = ivar_getOffset(aIvar);
                 SEL action = *(SEL *)((const char *)(__bridge const void *)container + offset);
@@ -406,8 +362,16 @@ static void DLG_InvokeNonAnalyticsGestures(UIView *btn) {
                     [tName containsString:@"_UISelectionInteraction"]) {
                     continue;
                 }
-                if ([target respondsToSelector:action]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                if (![target respondsToSelector:action]) continue;
+                NSMethodSignature *sig = [target methodSignatureForSelector:action];
+                if (!sig) continue;
+                if (sig.numberOfArguments == 2) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, action);
+                } else if (sig.numberOfArguments == 3) {
+                    const char *argType = [sig getArgumentTypeAtIndex:2];
+                    if (argType && argType[0] == '@') {
+                        ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                    }
                 }
             }
         } @catch (NSException * __unused ex) {
@@ -539,129 +503,139 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 @end
 
 static void DLG_ApplyAdapterToBar(UIView *bar) {
-    if (!bar || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
+    if (gInAdapterLayout) return;
+    if (!bar || !bar.superview || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
         return;
     }
 
-    if (!DLG_IsEnabled()) {
-        DLG_RemoveAdapterFromBar(bar);
-        return;
-    }
-
-    DLG_HideOriginalSubviews(bar);
-
-    UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
-    DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
-
-    if (!nativeBar) {
-        nativeBar = [[UITabBar alloc] initWithFrame:bar.bounds];
-        nativeBar.tag = DLGNativeTabBarTag;
-        nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        nativeBar.opaque = NO;
-        nativeBar.backgroundColor = nil;
-        nativeBar.layer.backgroundColor = NULL;
-        nativeBar.barTintColor = nil;
-        nativeBar.translucent = YES;
-        nativeBar.clipsToBounds = NO;
-        nativeBar.userInteractionEnabled = YES;
-
-        delegate = [[DLGNativeTabBarDelegate alloc] init];
-        delegate.hostBar = bar;
-        nativeBar.delegate = delegate;
-
-        objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(bar, kDLGNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [bar addSubview:nativeBar];
-    } else {
-        delegate.hostBar = bar;
-        nativeBar.opaque = NO;
-        nativeBar.backgroundColor = nil;
-        nativeBar.layer.backgroundColor = NULL;
-        nativeBar.userInteractionEnabled = YES;
-        if (bar.subviews.lastObject != nativeBar) {
-            [bar bringSubviewToFront:nativeBar];
+    gInAdapterLayout = YES;
+    @try {
+        if (!DLG_IsEnabled()) {
+            DLG_RemoveAdapterFromBar(bar);
+            return;
         }
-    }
 
-    nativeBar.frame = bar.bounds;
-    DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
+        DLG_HideOriginalSubviews(bar);
 
-    if (!objc_getAssociatedObject(bar, kDLGInitSyncDoneKey)) {
-        objc_setAssociatedObject(bar, kDLGInitSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        static const double startupDelays[3] = { 0.40, 1.20, 2.80 };
-        DLG_ScheduleSync(bar, startupDelays, 3);
-    }
+        UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
+        DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
 
-    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
-    if (buttons.count == 0) return;
+        if (!nativeBar) {
+            nativeBar = [[UITabBar alloc] initWithFrame:bar.bounds];
+            nativeBar.tag = DLGNativeTabBarTag;
+            nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            nativeBar.opaque = NO;
+            nativeBar.backgroundColor = nil;
+            nativeBar.layer.backgroundColor = NULL;
+            nativeBar.barTintColor = nil;
+            nativeBar.translucent = YES;
+            nativeBar.clipsToBounds = NO;
+            nativeBar.userInteractionEnabled = YES;
 
-    UIColor *badgeRed = [UIColor colorWithRed:254.0/255.0 green:44.0/255.0 blue:85.0/255.0 alpha:1.0];
-    UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
-    NSInteger syncedBtnIdx = DLG_MappedButtonIndexForTBC(tbc, buttons);
+            delegate = [[DLGNativeTabBarDelegate alloc] init];
+            delegate.hostBar = bar;
+            nativeBar.delegate = delegate;
 
-    if (nativeBar.items.count != buttons.count) {
-        NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:buttons.count];
-        for (NSUInteger i = 0; i < buttons.count; i++) {
-            UIView *btn = buttons[i];
-            UITabBarItem *item = nil;
-            if (DLG_IsPlusButton(btn)) {
-                UIImage *plusImg = DLG_ExtractPlusImage(btn);
-                item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
-                item.imageInsets = UIEdgeInsetsMake(5.0, 0.0, -5.0, 0.0);
-            } else {
-                NSString *title = DLG_FirstLabelText(btn) ?: @"";
-                item = [[UITabBarItem alloc] initWithTitle:title
-                                                     image:DLG_SymbolForDouyinTabTitle(title, NO)
-                                             selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
-                item.badgeColor = badgeRed;
-                item.badgeValue = DLG_ReadBadgeValue(btn);
+            objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(bar, kDLGNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [bar addSubview:nativeBar];
+        } else {
+            delegate.hostBar = bar;
+            if (nativeBar.opaque) nativeBar.opaque = NO;
+            if (!DLG_ColorIsClear(nativeBar.backgroundColor)) nativeBar.backgroundColor = nil;
+            if (nativeBar.layer.backgroundColor != NULL) nativeBar.layer.backgroundColor = NULL;
+            if (!nativeBar.userInteractionEnabled) nativeBar.userInteractionEnabled = YES;
+            if (bar.subviews.lastObject != nativeBar) {
+                [bar bringSubviewToFront:nativeBar];
             }
-            item.tag = (NSInteger)i;
-            [items addObject:item];
         }
-        [nativeBar setItems:items animated:NO];
-        if (syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)items.count) {
-            nativeBar.selectedItem = items[syncedBtnIdx];
-            objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        if (!CGRectEqualToRect(nativeBar.frame, bar.bounds)) {
+            nativeBar.frame = bar.bounds;
         }
+        DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
+
+        if (!objc_getAssociatedObject(bar, kDLGInitSyncDoneKey)) {
+            objc_setAssociatedObject(bar, kDLGInitSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            static const double startupDelays[3] = { 0.40, 1.20, 2.80 };
+            DLG_ScheduleSync(bar, startupDelays, 3);
+        }
+
+        NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
+        if (buttons.count == 0) return;
+
+        UIColor *badgeRed = [UIColor colorWithRed:254.0/255.0 green:44.0/255.0 blue:85.0/255.0 alpha:1.0];
+        UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
+        NSInteger syncedBtnIdx = DLG_MappedButtonIndexForTBC(tbc, buttons);
+
+        if (nativeBar.items.count != buttons.count) {
+            NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:buttons.count];
+            for (NSUInteger i = 0; i < buttons.count; i++) {
+                UIView *btn = buttons[i];
+                UITabBarItem *item = nil;
+                if (DLG_IsPlusButton(btn)) {
+                    UIImage *plusImg = DLG_ExtractPlusImage(btn);
+                    item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
+                    item.imageInsets = UIEdgeInsetsMake(5.0, 0.0, -5.0, 0.0);
+                } else {
+                    NSString *title = DLG_FirstLabelText(btn) ?: @"";
+                    item = [[UITabBarItem alloc] initWithTitle:title
+                                                         image:DLG_SymbolForDouyinTabTitle(title, NO)
+                                                 selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
+                    item.badgeColor = badgeRed;
+                    item.badgeValue = DLG_ReadBadgeValue(btn);
+                }
+                item.tag = (NSInteger)i;
+                [items addObject:item];
+            }
+            [nativeBar setItems:items animated:NO];
+            if (syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)items.count) {
+                nativeBar.selectedItem = items[syncedBtnIdx];
+                objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (tbc) {
+                objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            return;
+        }
+
+        for (NSUInteger i = 0; i < buttons.count && i < nativeBar.items.count; i++) {
+            UIView *btn = buttons[i];
+            UITabBarItem *item = nativeBar.items[i];
+            if (DLG_IsPlusButton(btn)) continue;
+
+            NSString *title = DLG_FirstLabelText(btn);
+            if (title.length > 0 && ![item.title isEqualToString:title]) {
+                item.title = title;
+                item.image = DLG_SymbolForDouyinTabTitle(title, NO);
+                item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES);
+            }
+            if (![item.badgeColor isEqual:badgeRed]) {
+                item.badgeColor = badgeRed;
+            }
+            NSString *badge = DLG_ReadBadgeValue(btn);
+            if ((item.badgeValue != badge) && ![item.badgeValue isEqualToString:badge]) {
+                item.badgeValue = badge;
+            }
+        }
+
+        // 仅当宿主 tbc.selectedIndex 相对上次观测值真正变化时才反向同步，避免把用户刚点击的 Tab 错误拉回 index 0
         if (tbc) {
-            objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return;
-    }
-
-    for (NSUInteger i = 0; i < buttons.count && i < nativeBar.items.count; i++) {
-        UIView *btn = buttons[i];
-        UITabBarItem *item = nativeBar.items[i];
-        if (DLG_IsPlusButton(btn)) continue;
-
-        NSString *title = DLG_FirstLabelText(btn);
-        if (title.length > 0 && ![item.title isEqualToString:title]) {
-            item.title = title;
-            item.image = DLG_SymbolForDouyinTabTitle(title, NO);
-            item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES);
-        }
-        item.badgeColor = badgeRed;
-        NSString *badge = DLG_ReadBadgeValue(btn);
-        if ((item.badgeValue != badge) && ![item.badgeValue isEqualToString:badge]) {
-            item.badgeValue = badge;
-        }
-    }
-
-    // 仅当宿主 tbc.selectedIndex 相对上次观测值真正变化时才反向同步，避免把用户刚点击的 Tab 错误拉回 index 0
-    if (tbc) {
-        NSNumber *lastObs = objc_getAssociatedObject(bar, kDLGLastObservedVCKey);
-        if (!lastObs || [lastObs unsignedIntegerValue] != tbc.selectedIndex) {
-            objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)nativeBar.items.count &&
-                !DLG_IsPlusButton(buttons[syncedBtnIdx])) {
-                UITabBarItem *targetItem = nativeBar.items[syncedBtnIdx];
-                if (nativeBar.selectedItem != targetItem) {
-                    nativeBar.selectedItem = targetItem;
-                    objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSNumber *lastObs = objc_getAssociatedObject(bar, kDLGLastObservedVCKey);
+            if (!lastObs || [lastObs unsignedIntegerValue] != tbc.selectedIndex) {
+                objc_setAssociatedObject(bar, kDLGLastObservedVCKey, @(tbc.selectedIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (syncedBtnIdx >= 0 && syncedBtnIdx < (NSInteger)nativeBar.items.count &&
+                    !DLG_IsPlusButton(buttons[syncedBtnIdx])) {
+                    UITabBarItem *targetItem = nativeBar.items[syncedBtnIdx];
+                    if (nativeBar.selectedItem != targetItem) {
+                        nativeBar.selectedItem = targetItem;
+                        objc_setAssociatedObject(bar, kDLGLastNormalIdxKey, @(syncedBtnIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
                 }
             }
         }
+    } @finally {
+        gInAdapterLayout = NO;
     }
 }
 
@@ -670,12 +644,6 @@ static void hook_layoutSubviews(UIView *self, SEL _cmd) {
         gOrigLayoutSubviews(self, _cmd);
     }
     DLG_ApplyAdapterToBar(self);
-}
-
-static void hook_setBackgroundImagesHidden(UIView *self, SEL _cmd, BOOL hidden) {
-    if (gOrigSetBgImagesHidden) {
-        gOrigSetBgImagesHidden(self, _cmd, DLG_IsEnabled() ? YES : hidden);
-    }
 }
 
 static void hook_switchToLightModeDouble(UIView *self, SEL _cmd, double progress, id businessID) {
@@ -707,14 +675,6 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     IMP origLayout = NULL;
     if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
-    }
-
-    SEL bgHiddenSel = NSSelectorFromString(@"setBackgroundImagesHidden:");
-    if (class_getInstanceMethod(barCls, bgHiddenSel)) {
-        IMP origBg = NULL;
-        if (DLG_SwizzleInstanceMethod(barCls, bgHiddenSel, (IMP)hook_setBackgroundImagesHidden, &origBg)) {
-            gOrigSetBgImagesHidden = (void (*)(UIView *, SEL, BOOL))origBg;
-        }
     }
 
     SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");
