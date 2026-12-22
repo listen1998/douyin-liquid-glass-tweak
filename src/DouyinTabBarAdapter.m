@@ -11,7 +11,8 @@ static const void *kDLGNativeDelegateKey  = &kDLGNativeDelegateKey;
 static const void *kDLGSavedStateKey      = &kDLGSavedStateKey;
 static const void *kDLGLastNormalIdxKey   = &kDLGLastNormalIdxKey;
 static const void *kDLGLastObservedVCKey  = &kDLGLastObservedVCKey;
-static const void *kDLGInitSyncDoneKey    = &kDLGInitSyncDoneKey;
+static const void *kDLGInitSyncDoneKey     = &kDLGInitSyncDoneKey;
+static const void *kDLGFeedExtendedDeltaKey = &kDLGFeedExtendedDeltaKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigTBCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
@@ -22,6 +23,7 @@ static void (*gOrigFeedTVCViewDidLayout)(UIViewController *, SEL) = NULL;
 static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
+static BOOL gInInteractionLayout = NO;
 
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
@@ -822,6 +824,8 @@ static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
 static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
     CGRect target = frame;
     if (DLG_ShouldExtendFeedFrame(target, self.superview)) {
+        CGFloat diff = self.superview.bounds.size.height - target.size.height;
+        objc_setAssociatedObject(self, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         target.size.height = self.superview.bounds.size.height;
     }
     if (gOrigFeedSetFrame) {
@@ -839,6 +843,8 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
     for (UIView *sub in self.view.subviews) {
         if ([sub isKindOfClass:feedCls] && DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
             CGRect f = sub.frame;
+            CGFloat diff = self.view.bounds.size.height - f.size.height;
+            objc_setAssociatedObject(sub, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             f.size.height = self.view.bounds.size.height;
             sub.frame = f;
             UITableView *tv = (UITableView *)sub;
@@ -858,31 +864,63 @@ static CGFloat hook_feedHeightForRow(id self, SEL _cmd, UITableView *tableView, 
         CGFloat th = tableView.bounds.size.height;
         CGFloat diff = th - h;
         if (th >= 700.0 && diff >= 45.0 && diff <= 105.0) {
+            objc_setAssociatedObject(tableView, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             return th;
         }
     }
     return h;
 }
 
-static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
-    if (DLG_IsEnabled() && self.view && self.view.window) {
-        CGFloat winH = self.view.window.bounds.size.height;
-        CGRect vf = [self.view convertRect:self.view.bounds toView:self.view.window];
-        // 仅当交互层已延展到屏幕最底部（874pt）时，才补足 49pt 底部安全区避免按钮/文案掉进液态底栏
-        BOOL fullToBottom = (winH >= 700.0 && (vf.origin.y + vf.size.height) >= (winH - 2.0));
-        CGFloat targetBottom = fullToBottom ? 49.0 : 0.0;
-        if (fabs(self.additionalSafeAreaInsets.bottom - targetBottom) > 0.5) {
-            UIEdgeInsets cur = self.additionalSafeAreaInsets;
-            cur.bottom = targetBottom;
-            self.additionalSafeAreaInsets = cur;
+static CGFloat DLG_AncestorExtendedFeedDelta(UIView *view) {
+    Class feedCls = NSClassFromString(@"AWEFeedTableView");
+    if (!feedCls) return 0.0;
+    UIView *cur = view.superview;
+    NSUInteger steps = 0;
+    while (cur && steps < 10) {
+        if ([cur isKindOfClass:feedCls]) {
+            NSNumber *delta = objc_getAssociatedObject(cur, kDLGFeedExtendedDeltaKey);
+            return delta ? [delta doubleValue] : 0.0;
         }
-    } else if (!DLG_IsEnabled() && self.additionalSafeAreaInsets.bottom > 0.5) {
+        cur = cur.superview;
+        steps++;
+    }
+    return 0.0;
+}
+
+static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (self.additionalSafeAreaInsets.bottom > 0.5) {
         UIEdgeInsets cur = self.additionalSafeAreaInsets;
         cur.bottom = 0.0;
         self.additionalSafeAreaInsets = cur;
     }
+
+    BOOL adjusted = NO;
+    if (DLG_IsEnabled() && !gInInteractionLayout && self.view && self.view.superview) {
+        CGFloat delta = DLG_AncestorExtendedFeedDelta(self.view);
+        CGFloat sh = self.view.superview.bounds.size.height;
+        if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0) {
+            CGFloat targetH = sh - delta;
+            CGRect f = self.view.frame;
+            if (fabs(f.origin.y) <= 1.0 && f.size.height > targetH + 1.0) {
+                f.size.height = targetH;
+                self.view.frame = f;
+                adjusted = YES;
+            }
+        }
+    }
+
     if (gOrigInteractionViewDidLayout) {
         gOrigInteractionViewDidLayout(self, _cmd);
+    }
+
+    if (adjusted && !gInInteractionLayout) {
+        gInInteractionLayout = YES;
+        @try {
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
+        } @finally {
+            gInInteractionLayout = NO;
+        }
     }
 }
 
