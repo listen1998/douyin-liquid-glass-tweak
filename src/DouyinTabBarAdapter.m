@@ -712,7 +712,25 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
 
     UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
-    BOOL fired = DLG_InvokeLongPressRecognizersInView(targetBtn);
+    BOOL fired = NO;
+
+    UITabBarController *tbc = DLG_FindOwningTabBarController(hostBar);
+    SEL canSel = NSSelectorFromString(@"tabBarButtonCanHandleLongPress:");
+    SEL handleSel = NSSelectorFromString(@"tabBarButtonHandleLongPress:gestureRecognizer:");
+    if (tbc && [tbc respondsToSelector:handleSel]) {
+        BOOL canHandle = YES;
+        if ([tbc respondsToSelector:canSel]) {
+            canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
+        }
+        if (canHandle) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, gr);
+            fired = YES;
+        }
+    }
+
+    if (!fired) {
+        fired = DLG_InvokeLongPressRecognizersInView(targetBtn);
+    }
     if (!fired) {
         for (UIView *sub in targetBtn.subviews) {
             if (DLG_InvokeLongPressRecognizersInView(sub)) {
