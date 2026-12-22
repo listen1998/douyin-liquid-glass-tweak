@@ -13,8 +13,13 @@ static const void *kDLGLastNormalIdxKey   = &kDLGLastNormalIdxKey;
 static const void *kDLGLastObservedVCKey  = &kDLGLastObservedVCKey;
 static const void *kDLGInitSyncDoneKey     = &kDLGInitSyncDoneKey;
 static const void *kDLGFeedExtendedDeltaKey = &kDLGFeedExtendedDeltaKey;
+static const void *kDLGHostWantsHiddenKey  = &kDLGHostWantsHiddenKey;
+static const void *kDLGHostWantsAlphaKey   = &kDLGHostWantsAlphaKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
+static void (*gOrigBarSetHidden)(UIView *, SEL, BOOL) = NULL;
+static void (*gOrigBarSetAlpha)(UIView *, SEL, CGFloat) = NULL;
+static void (*gOrigUpdateSepHidden)(UIViewController *, SEL, BOOL) = NULL;
 static void (*gOrigTBCViewDidLayoutSubviews)(UIViewController *, SEL) = NULL;
 static void (*gOrigUpdateTabBarButtons)(UIView *, SEL, id) = NULL;
 static void (*gOrigUpdateTabBarButtonsAnim)(UIView *, SEL, id, BOOL) = NULL;
@@ -246,30 +251,10 @@ static NSString *DLG_FirstLabelText(UIView *view) {
 }
 
 static UIImage *DLG_ExtractPlusImage(UIView *plusBtn) {
-    for (UIView *sub in plusBtn.subviews) {
-        if ([sub isKindOfClass:[UIImageView class]]) {
-            UIImage *src = ((UIImageView *)sub).image;
-            if (!src || src.size.width <= 0.1 || src.size.height <= 0.1) continue;
-            CGSize target = CGSizeMake(40.0, 26.0);
-            CGFloat scale = MIN(target.width / src.size.width, target.height / src.size.height);
-            CGSize drawSize = CGSizeMake(src.size.width * scale, src.size.height * scale);
-            CGRect drawRect = CGRectMake((target.width - drawSize.width) * 0.5,
-                                         (target.height - drawSize.height) * 0.5,
-                                         drawSize.width,
-                                         drawSize.height);
-            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-            fmt.opaque = NO;
-            fmt.scale = 0.0;
-            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt];
-            UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull __unused ctx) {
-                [src drawInRect:drawRect];
-            }];
-            return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-        }
-    }
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:24.0
-                                                                                      weight:UIImageSymbolWeightSemibold];
-    return [UIImage systemImageNamed:@"plus.rectangle.fill" withConfiguration:cfg];
+    (void)plusBtn;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22.0
+                                                                                      weight:UIImageSymbolWeightMedium];
+    return [UIImage systemImageNamed:@"plus.app" withConfiguration:cfg];
 }
 
 static NSString *DLG_ReadBadgeValue(UIView *button) {
@@ -755,12 +740,22 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
 @end
 
 static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
-    (void)bar;
+    if (bar) {
+        NSNumber *hostHidden = objc_getAssociatedObject(bar, kDLGHostWantsHiddenKey);
+        if (hostHidden && hostHidden.boolValue) return NO;
+        NSNumber *hostAlpha = objc_getAssociatedObject(bar, kDLGHostWantsAlphaKey);
+        if (hostAlpha && hostAlpha.doubleValue <= 0.05) return NO;
+        if (bar.superview && bar.frame.origin.y >= bar.superview.bounds.size.height - 1.0) {
+            return NO;
+        }
+    }
     if (!tbc) return YES;
+    if (tbc.presentedViewController != nil) return NO;
     if (tbc.navigationController && tbc.navigationController.topViewController != tbc) {
         return NO;
     }
     UIViewController *selVC = tbc.selectedViewController;
+    if (selVC && selVC.presentedViewController != nil) return NO;
     if ([selVC isKindOfClass:[UINavigationController class]]) {
         if (((UINavigationController *)selVC).viewControllers.count > 1) {
             return NO;
@@ -811,6 +806,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             nativeBar.backgroundColor = nil;
             nativeBar.layer.backgroundColor = NULL;
             nativeBar.barTintColor = nil;
+            nativeBar.shadowImage = [UIImage new];
             nativeBar.translucent = YES;
             nativeBar.clipsToBounds = NO;
 
@@ -828,19 +824,22 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
 
             objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(bar, kDLGNativeDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [hostContainer addSubview:nativeBar];
+            [hostContainer insertSubview:nativeBar aboveSubview:bar];
         } else {
             delegate.hostBar = bar;
             if (nativeBar.superview != hostContainer) {
                 [nativeBar removeFromSuperview];
-                [hostContainer addSubview:nativeBar];
+                [hostContainer insertSubview:nativeBar aboveSubview:bar];
+            } else {
+                NSUInteger barIdx = [hostContainer.subviews indexOfObjectIdenticalTo:bar];
+                NSUInteger nativeIdx = [hostContainer.subviews indexOfObjectIdenticalTo:nativeBar];
+                if (barIdx != NSNotFound && nativeIdx != barIdx + 1) {
+                    [hostContainer insertSubview:nativeBar aboveSubview:bar];
+                }
             }
             if (nativeBar.opaque) nativeBar.opaque = NO;
             if (!DLG_ColorIsClear(nativeBar.backgroundColor)) nativeBar.backgroundColor = nil;
             if (nativeBar.layer.backgroundColor != NULL) nativeBar.layer.backgroundColor = NULL;
-            if (hostContainer.subviews.lastObject != nativeBar) {
-                [hostContainer bringSubviewToFront:nativeBar];
-            }
         }
 
         if (nativeBar.hidden != !isOnRoot) nativeBar.hidden = !isOnRoot;
@@ -1080,11 +1079,17 @@ static void DLG_SoftenProgressTrackInView(UIView *root) {
         [q removeObjectAtIndex:0];
         visited++;
         if ([v isKindOfClass:progCls]) {
-            for (UIView *sub in v.subviews) {
+            NSMutableArray<UIView *> *pq = [NSMutableArray arrayWithArray:v.subviews];
+            NSUInteger pVisited = 0;
+            while (pq.count > 0 && pVisited < 40) {
+                UIView *sub = pq.firstObject;
+                [pq removeObjectAtIndex:0];
+                pVisited++;
                 if (sub.bounds.size.height <= 4.0 && sub.bounds.size.width > 100.0) {
                     sub.backgroundColor = [UIColor clearColor];
                     sub.layer.backgroundColor = NULL;
                 }
+                [pq addObjectsFromArray:sub.subviews];
             }
             return;
         }
@@ -1219,6 +1224,39 @@ static void hook_updateTabBarButtonsAnim(UIView *self, SEL _cmd, id buttons, BOO
     DLG_ApplyAdapterToBar(self);
 }
 
+static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (!gInAdapterLayout) {
+        objc_setAssociatedObject(self, kDLGHostWantsHiddenKey, @(hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    BOOL target = (!gInAdapterLayout && DLG_IsEnabled()) ? YES : hidden;
+    if (gOrigBarSetHidden) {
+        gOrigBarSetHidden(self, _cmd, target);
+    }
+    if (!gInAdapterLayout && DLG_IsEnabled()) {
+        DLG_ApplyAdapterToBar(self);
+    }
+}
+
+static void hook_barSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    if (!gInAdapterLayout) {
+        objc_setAssociatedObject(self, kDLGHostWantsAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGFloat target = (!gInAdapterLayout && DLG_IsEnabled()) ? 0.0 : alpha;
+    if (gOrigBarSetAlpha) {
+        gOrigBarSetAlpha(self, _cmd, target);
+    }
+    if (!gInAdapterLayout && DLG_IsEnabled()) {
+        DLG_ApplyAdapterToBar(self);
+    }
+}
+
+static void hook_updateBottomTabSeparatorLineHidden(UIViewController *self, SEL _cmd, BOOL hidden) {
+    BOOL target = DLG_IsEnabled() ? YES : hidden;
+    if (gOrigUpdateSepHidden) {
+        gOrigUpdateSepHidden(self, _cmd, target);
+    }
+}
+
 void DLG_InstallDouyinTabBarAdapter(void) {
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
@@ -1226,6 +1264,16 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     IMP origLayout = NULL;
     if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
         gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
+    }
+
+    IMP origSetHidden = NULL;
+    if (DLG_SwizzleInstanceMethod(barCls, @selector(setHidden:), (IMP)hook_barSetHidden, &origSetHidden)) {
+        gOrigBarSetHidden = (void (*)(UIView *, SEL, BOOL))origSetHidden;
+    }
+
+    IMP origSetAlpha = NULL;
+    if (DLG_SwizzleInstanceMethod(barCls, @selector(setAlpha:), (IMP)hook_barSetAlpha, &origSetAlpha)) {
+        gOrigBarSetAlpha = (void (*)(UIView *, SEL, CGFloat))origSetAlpha;
     }
 
     SEL updSel = NSSelectorFromString(@"updateTabBarButtons:");
@@ -1248,6 +1296,13 @@ void DLG_InstallDouyinTabBarAdapter(void) {
         IMP origTBC = NULL;
         if (DLG_SwizzleInstanceMethod(tbcCls, @selector(viewDidLayoutSubviews), (IMP)hook_tbcViewDidLayoutSubviews, &origTBC)) {
             gOrigTBCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origTBC;
+        }
+        SEL sepSel = NSSelectorFromString(@"updateBottomTabSeparatorLineHidden:");
+        if (class_getInstanceMethod(tbcCls, sepSel)) {
+            IMP origSep = NULL;
+            if (DLG_SwizzleInstanceMethod(tbcCls, sepSel, (IMP)hook_updateBottomTabSeparatorLineHidden, &origSep)) {
+                gOrigUpdateSepHidden = (void (*)(UIViewController *, SEL, BOOL))origSep;
+            }
         }
     }
 
