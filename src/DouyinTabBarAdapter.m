@@ -216,7 +216,17 @@ static NSArray<UIView *> *DLG_OrderedTabButtons(UIView *bar) {
                         [filtered addObject:(UIView *)item];
                     }
                 }
-                if (filtered.count > 0) return filtered;
+                if (filtered.count > 0) {
+                    // tabBarButtons order need not match visual order;
+                    // sort by x so index mapping cannot cross buttons.
+                    [filtered sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+                        CGFloat ax = a.frame.origin.x, bx = b.frame.origin.x;
+                        if (ax < bx) return NSOrderedAscending;
+                        if (ax > bx) return NSOrderedDescending;
+                        return NSOrderedSame;
+                    }];
+                    return filtered;
+                }
             }
         }
     } @catch (NSException * __unused ex) {
@@ -663,6 +673,27 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 @property (nonatomic, weak) UIView *hostBar;
 @end
 
+// Proxy long-press recognizer attached to the ORIGINAL Douyin button.
+// The host handler reads recognizer.view/state/location; forwarding our
+// native-bar recognizer gave it the wrong view and coordinates, and
+// only Began was ever sent. This proxy mirrors the full sequence in
+// the original button's coordinate space.
+@interface DLGProxyLongPressRecognizer : UILongPressGestureRecognizer
+@property (nonatomic) UIGestureRecognizerState proxyState;
+@property (nonatomic) CGPoint proxyLocationInWindow;
+@end
+
+@implementation DLGProxyLongPressRecognizer
+- (UIGestureRecognizerState)state { return self.proxyState; }
+- (CGPoint)locationInView:(UIView *)view {
+    if (!view) return self.proxyLocationInWindow;
+    return [view convertPoint:self.proxyLocationInWindow fromView:nil];
+}
+@end
+
+static const void *kDLGProxyRecognizerKey = &kDLGProxyRecognizerKey;
+static const void *kDLGSuppressTapUntilKey = &kDLGSuppressTapUntilKey;
+
 @implementation DLGNativeTabBarDelegate
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
@@ -674,6 +705,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
+    NSNumber *suppressUntil = objc_getAssociatedObject(hostBar, kDLGSuppressTapUntilKey);
+    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue) {
+        return; // release tap after a long press must not switch tabs
+    }
 
     NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
     NSInteger idx = item.tag;
@@ -749,7 +784,6 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
 }
 
 - (void)handleNativeTabLongPress:(UILongPressGestureRecognizer *)gr {
-    if (gr.state != UIGestureRecognizerStateBegan) return;
     UIView *hostBar = self.hostBar;
     UIView *nativeView = gr.view;
     if (!hostBar || !nativeView) return;
@@ -780,6 +814,19 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             if (fa.origin.x > fb.origin.x) return NSOrderedDescending;
             return NSOrderedSame;
         }];
+        // The native bar hierarchy holds two sets of _UITabButtons at the
+        // same x positions; dedupe or index mapping crosses buttons.
+        NSMutableArray<UIView *> *uniqueTabBtns = [NSMutableArray array];
+        for (UIView *button in tabBtns) {
+            CGFloat x = [button convertRect:button.bounds toView:nativeView].origin.x;
+            BOOL duplicate = NO;
+            for (UIView *kept in uniqueTabBtns) {
+                CGFloat keptX = [kept convertRect:kept.bounds toView:nativeView].origin.x;
+                if (fabs(keptX - x) < 1) { duplicate = YES; break; }
+            }
+            if (!duplicate) [uniqueTabBtns addObject:button];
+        }
+        tabBtns = uniqueTabBtns;
         for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
             CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
             if (CGRectContainsPoint(CGRectInset(bf, -6.0, -10.0), pt)) {
@@ -805,32 +852,55 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     SEL handleSel = NSSelectorFromString(@"tabBarButtonHandleLongPress:gestureRecognizer:");
     if (tbc && [tbc respondsToSelector:handleSel]) {
         BOOL canHandle = YES;
-        if ([tbc respondsToSelector:canSel]) {
+        if (gr.state == UIGestureRecognizerStateBegan &&
+            [tbc respondsToSelector:canSel]) {
             canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
         }
         if (canHandle) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, gr);
+            DLGProxyLongPressRecognizer *proxy =
+                objc_getAssociatedObject(targetBtn, kDLGProxyRecognizerKey);
+            if (!proxy) {
+                proxy = [[DLGProxyLongPressRecognizer alloc]
+                    initWithTarget:nil action:nil];
+                [targetBtn addGestureRecognizer:proxy];
+                objc_setAssociatedObject(targetBtn, kDLGProxyRecognizerKey, proxy,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            proxy.proxyState = gr.state;
+            proxy.proxyLocationInWindow = [gr locationInView:nil];
+            ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, proxy);
             fired = YES;
         }
     }
+    if (gr.state == UIGestureRecognizerStateEnded ||
+        gr.state == UIGestureRecognizerStateCancelled ||
+        gr.state == UIGestureRecognizerStateFailed) {
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
+            @(NSDate.date.timeIntervalSince1970 + 1.0),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
+        if (tbc && [tbc respondsToSelector:resetSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(tbc, resetSel, targetBtn);
+        }
+    }
 
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         fired = DLG_InvokeLongPressRecognizersInView(targetBtn);
     }
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         for (UIView *sub in targetBtn.subviews) {
             if (DLG_InvokeLongPressRecognizersInView(sub)) {
                 fired = YES;
             }
         }
     }
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         fired = DLG_InvokeDirectSelectorIfVoid(targetBtn, @"onLongPress")
              || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"longPressAction")
              || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"handleLongPress");
     }
 
-    if (fired) {
+    if (fired && gr.state == UIGestureRecognizerStateBegan) {
         UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
         [fb impactOccurred];
         static const double postLongDelays[3] = { 0.10, 0.30, 0.70 };
