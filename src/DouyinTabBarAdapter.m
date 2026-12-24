@@ -1594,13 +1594,11 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
     }
 
     if (softenProgress && DLG_IsEnabled() && vc.view.superview) {
-        DLG_SoftenProgressTrackInView(vc.view.superview);
-        UIView *sup = vc.view.superview;
-        for (NSNumber *d in @[@0.1, @0.3, @0.6]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if (DLG_IsEnabled()) DLG_SoftenProgressTrackInView(sup);
-            });
+        static NSTimeInterval lastSoften = 0;
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        if (now - lastSoften > 0.2) {
+            lastSoften = now;
+            DLG_SoftenProgressTrackInView(vc.view.superview);
         }
     }
 }
