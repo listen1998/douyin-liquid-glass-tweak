@@ -1,5 +1,6 @@
 #import "ViewScanner.h"
 // Standalone: config keys shared with tweak via NSUserDefaults only.
+static const NSInteger DLGNativeTabBarTag = 2026031;
 static NSString * const DLGConfigEnabledKey = @"com.dlg.enabled";
 static NSString * const DLGConfigThemeModeKey = @"com.dlg.themeMode";
 #import <QuartzCore/QuartzCore.h>
