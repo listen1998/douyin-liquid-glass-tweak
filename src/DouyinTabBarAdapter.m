@@ -1004,10 +1004,12 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         BOOL isOnRoot = DLG_IsOnRootTabScreen(bar, tbc);
         UIView *hostContainer = bar.superview;
 
-        DLG_HideOriginalSubviews(bar);
-        if (!bar.hidden) bar.hidden = YES;
-        if (bar.alpha > 0.001) bar.alpha = 0.0;
-        if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
+        if (!gDLGAnchorVisible) {
+            DLG_HideOriginalSubviews(bar);
+            if (!bar.hidden) bar.hidden = YES;
+            if (bar.alpha > 0.001) bar.alpha = 0.0;
+            if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
+        }
 
         UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
         DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
