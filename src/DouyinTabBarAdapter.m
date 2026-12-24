@@ -45,6 +45,10 @@ static void (*gOrigMallViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
 
+static BOOL DLG_DebugGroupEnabled(NSString *key) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+    return v ? [v boolValue] : YES;
+}
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
     return val ? [val boolValue] : YES;
@@ -1428,7 +1432,7 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigFeedTVCViewDidLayout) {
         gOrigFeedTVCViewDidLayout(self, _cmd);
     }
-    if (!DLG_IsEnabled() || !self.view) return;
+    if (!DLG_IsEnabled() || !DLG_DebugGroupEnabled(@"dlg.debug.feed") || !self.view) return;
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
     if (!feedCls) return;
     for (UIView *sub in self.view.subviews) {
@@ -1905,6 +1909,7 @@ static void hook_updateTabBarButtonsAnim(UIView *self, SEL _cmd, id buttons, BOO
 }
 
 static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.sethidden")) { if (gOrigBarSetHidden) gOrigBarSetHidden(self, _cmd, hidden); return; }
     if (gDLGAnchorVisible) { if (gOrigBarSetHidden) gOrigBarSetHidden(self, _cmd, hidden); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsHiddenKey, @(hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1919,6 +1924,7 @@ static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
 }
 
 static void hook_barSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.sethidden")) { if (gOrigBarSetAlpha) gOrigBarSetAlpha(self, _cmd, alpha); return; }
     if (gDLGAnchorVisible) { if (gOrigBarSetAlpha) gOrigBarSetAlpha(self, _cmd, alpha); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1939,7 +1945,41 @@ static void hook_updateBottomTabSeparatorLineHidden(UIViewController *self, SEL 
     }
 }
 
+
+@interface DLGDebugPanel : NSObject
++ (instancetype)shared;
+- (void)handle:(UILongPressGestureRecognizer *)gr;
+@end
+@implementation DLGDebugPanel
++ (instancetype)shared { static DLGDebugPanel *p; static dispatch_once_t t; dispatch_once(&t, ^{ p = [DLGDebugPanel new]; }); return p; }
+- (void)handle:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *w = gr.view.window ?: (UIWindow *)gr.view;
+    UIViewController *root = w.rootViewController;
+    while (root.presentedViewController) root = root.presentedViewController;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"调试开关" message:@"关掉一组测缩放" preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *items = @[@[@"Feed扩展", @"dlg.debug.feed"], @[@"底栏显隐拦截", @"dlg.debug.sethidden"], @[@"其他Layout", @"dlg.debug.layout"]];
+    for (NSArray *it in items) {
+        BOOL on = DLG_DebugGroupEnabled(it[1]);
+        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@：%@", it[0], on ? @"开" : @"关"] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            [[NSUserDefaults standardUserDefaults] setBool:!on forKey:it[1]];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [root presentViewController:alert animated:YES completion:nil];
+}
+@end
+
 void DLG_InstallDouyinTabBarAdapter(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *w = UIApplication.sharedApplication.keyWindow;
+        if (!w) return;
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[DLGDebugPanel shared] action:@selector(handle:)];
+        lp.numberOfTouchesRequired = 3;
+        lp.minimumPressDuration = 0.8;
+        lp.cancelsTouchesInView = NO;
+        [w addGestureRecognizer:lp];
+    });
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
 
