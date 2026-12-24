@@ -450,6 +450,28 @@ static NSString *DLG_ReadBadgeValue(UIView *button) {
     return nil;
 }
 
+
+// Titles follow system language (Apple locale), keyed by host title.
+static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
+    NSString *lang = NSLocale.preferredLanguages.firstObject ?: @"zh-Hans";
+    NSDictionary *table = nil;
+    if ([lang hasPrefix:@"zh-Hant"] || [lang hasPrefix:@"zh-TW"] || [lang hasPrefix:@"zh-HK"]) {
+        table = @{@"首页":@"首頁", @"朋友":@"朋友", @"商城":@"商城", @"消息":@"訊息", @"我":@"我", @"关注":@"關注", @"同城":@"同城"};
+    } else if ([lang hasPrefix:@"zh"]) {
+        return hostTitle;
+    } else if ([lang hasPrefix:@"ja"]) {
+        table = @{@"首页":@"ホーム", @"朋友":@"友達", @"商城":@"ショップ", @"消息":@"受信箱", @"我":@"プロフィール", @"关注":@"フォロー中", @"同城":@"近く"};
+    } else if ([lang hasPrefix:@"ko"]) {
+        table = @{@"首页":@"홈", @"朋友":@"친구", @"商城":@"샵", @"消息":@"받은편지함", @"我":@"프로필", @"关注":@"팔로잉", @"同城":@"근처"};
+    } else {
+        table = @{@"首页":@"Home", @"朋友":@"Friends", @"商城":@"Shop", @"消息":@"Inbox", @"我":@"Profile", @"关注":@"Following", @"同城":@"Nearby", @"推荐":@"For You", @"精选":@"Explore", @"热点":@"Trending"};
+    }
+    for (NSString *key in table) {
+        if ([hostTitle containsString:key]) return table[key];
+    }
+    return hostTitle;
+}
+
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -461,7 +483,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
-        name = selected ? @"message.fill" : @"message";
+        name = selected ? @"paperplane.fill" : @"paperplane";
     } else if ([title containsString:@"我"]) {
         name = selected ? @"person.fill" : @"person";
     } else if ([title containsString:@"商城"] || [title containsString:@"团购"]) {
@@ -764,6 +786,18 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     (void)gestureRecognizer;
     (void)otherGestureRecognizer;
     return YES;
+}
+
+- (void)handlePlusOverlayTap:(UIButton *)sender {
+    UIView *hostBar = self.hostBar;
+    if (!hostBar) return;
+    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        if (DLG_IsPlusButton(buttons[i])) {
+            DLG_TriggerDouyinButton(hostBar, buttons[i], buttons, (NSInteger)i);
+            return;
+        }
+    }
 }
 
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
@@ -1106,6 +1140,39 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
         DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
 
+        // Transparent overlay over plus item: tap triggers host plus without
+        // native selection, so the glass slider never slides onto it.
+        static const void *kDLGPlusOverlayKey = &kDLGPlusOverlayKey;
+        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+        if (!plusOverlay) {
+            plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
+            plusOverlay.backgroundColor = [UIColor clearColor];
+            [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
+                  forControlEvents:UIControlEventTouchUpInside];
+            objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        {
+            NSArray<UIView *> *btnsNow = DLG_OrderedTabButtons(bar);
+            NSInteger plusIdx = -1;
+            for (NSUInteger i = 0; i < btnsNow.count; i++) {
+                if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
+            }
+            if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
+                CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
+                plusOverlay.frame = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
+                                               targetFrame.origin.y, itemW, 56.0);
+                plusOverlay.hidden = NO;
+                if (plusOverlay.superview != hostContainer) {
+                    [hostContainer addSubview:plusOverlay];
+                } else {
+                    [hostContainer bringSubviewToFront:plusOverlay];
+                }
+            } else {
+                plusOverlay.hidden = YES;
+            }
+        }
+
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -1140,7 +1207,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else {
                     NSString *title = DLG_BestLabelText(btn) ?: @"";
-                    item = [[UITabBarItem alloc] initWithTitle:title
+                    item = [[UITabBarItem alloc] initWithTitle:DLG_LocalizedTitle(title)
                                                          image:DLG_SymbolForDouyinTabTitle(title, NO)
                                                  selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
                     item.badgeColor = badgeRed;
@@ -1185,8 +1252,9 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             }
 
             NSString *title = DLG_BestLabelText(btn);
-            if (title.length > 0 && ![item.title isEqualToString:title]) {
-                item.title = title;
+            NSString *locTitle = title.length ? DLG_LocalizedTitle(title) : nil;
+            if (locTitle.length > 0 && ![item.title isEqualToString:locTitle]) {
+                item.title = locTitle;
                 item.image = DLG_SymbolForDouyinTabTitle(title, NO);
                 item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES);
             }
