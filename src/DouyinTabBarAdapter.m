@@ -472,6 +472,38 @@ static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
     return hostTitle;
 }
 
+
+// Hand-drawn TikTok-style home icon (filled when selected, outline otherwise).
+static UIImage *DLG_DrawnHomeIcon(BOOL selected) {
+    CGSize size = CGSizeMake(28, 28);
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    [[UIColor blackColor] set];
+    UIBezierPath *house = [UIBezierPath bezierPath];
+    [house moveToPoint:CGPointMake(14, 3)];
+    [house addLineToPoint:CGPointMake(25, 12.5)];
+    [house addLineToPoint:CGPointMake(22.5, 12.5)];
+    [house addLineToPoint:CGPointMake(22.5, 24)];
+    [house addLineToPoint:CGPointMake(17, 24)];
+    [house addLineToPoint:CGPointMake(17, 17.5)];
+    [house addLineToPoint:CGPointMake(11, 17.5)];
+    [house addLineToPoint:CGPointMake(11, 24)];
+    [house addLineToPoint:CGPointMake(5.5, 24)];
+    [house addLineToPoint:CGPointMake(5.5, 12.5)];
+    [house addLineToPoint:CGPointMake(3, 12.5)];
+    [house closePath];
+    if (selected) {
+        [house fill];
+    } else {
+        house.lineWidth = 1.8;
+        house.lineJoinStyle = kCGLineJoinRound;
+        [house stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -479,11 +511,11 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        name = selected ? @"house.fill" : @"house";
+        return DLG_DrawnHomeIcon(selected);
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
-        name = selected ? @"paperplane.fill" : @"paperplane";
+        name = selected ? @"message.fill" : @"message";
     } else if ([title containsString:@"我"]) {
         name = selected ? @"person.fill" : @"person";
     } else if ([title containsString:@"商城"] || [title containsString:@"团购"]) {
@@ -997,8 +1029,8 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
                 DLG_ApplyAdapterToBar(b);
             }
         });
-        static const double postEndDelays[4] = { 0.3, 0.8, 1.5, 2.5 };
-        DLG_ScheduleSync(hostBar, postEndDelays, 4);
+        static const double postEndDelays[5] = { 0.05, 0.15, 0.3, 0.8, 1.5 };
+        DLG_ScheduleSync(hostBar, postEndDelays, 5);
     }
 
     if (!fired && gr.state == UIGestureRecognizerStateBegan) {
