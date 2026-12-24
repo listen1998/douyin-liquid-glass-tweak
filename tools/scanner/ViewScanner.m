@@ -1106,7 +1106,7 @@ static const NSInteger kDLGFloatingBtnTag = 2026032;
                        onVC:topVC];
     }]];
 
-    for (NSArray *it in @[@[@"Feed扩展", @"dlg.debug.feed"], @[@"底栏显隐拦截", @"dlg.debug.sethidden"], @[@"其他Layout", @"dlg.debug.layout"]]) {
+    for (NSArray *it in @[@[@"Feed扩展", @"dlg.debug.feed"], @[@"底栏显隐拦截", @"dlg.debug.sethidden"], @[@"其他Layout", @"dlg.debug.layout"], @[@"底栏同步", @"dlg.debug.sync"]]) {
         id v = [defaults objectForKey:it[1]];
         BOOL on = v ? [v boolValue] : YES;
         [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"调试-%@：%@", it[0], on ? @"开" : @"关"] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {

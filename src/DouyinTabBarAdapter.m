@@ -1045,6 +1045,7 @@ static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
 
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.sync")) return;
     static NSTimeInterval lastApply = 0;
     NSTimeInterval nowApply = NSDate.date.timeIntervalSince1970;
     if (objc_getAssociatedObject(bar, kDLGNativeTabBarKey) &&
