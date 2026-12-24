@@ -1041,6 +1041,11 @@ static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
 
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
+    static NSTimeInterval lastApply = 0;
+    NSTimeInterval nowApply = NSDate.date.timeIntervalSince1970;
+    if (objc_getAssociatedObject(bar, kDLGNativeTabBarKey) &&
+        nowApply - lastApply < 0.1) return;
+    lastApply = nowApply;
     if (!bar || !bar.superview || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
         return;
     }
