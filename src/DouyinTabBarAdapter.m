@@ -771,6 +771,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!hostBar) return;
     NSNumber *suppressUntil = objc_getAssociatedObject(hostBar, kDLGSuppressTapUntilKey);
     if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue) {
+        NSNumber *lastIdx = objc_getAssociatedObject(hostBar, kDLGLastNormalIdxKey);
+        NSInteger restore = lastIdx ? [lastIdx integerValue] : 0;
+        if (restore >= 0 && restore < (NSInteger)tabBar.items.count) {
+            tabBar.selectedItem = tabBar.items[restore];
+        }
         return; // release tap after a long press must not switch tabs
     }
 
@@ -868,6 +873,9 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
 
     UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
     if (gr.state == UIGestureRecognizerStateBegan) {
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
+            @(NSDate.date.timeIntervalSince1970 + 2.5),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSMutableArray<NSString *> *labels = [NSMutableArray array];
         DLG_CollectLabels(targetBtn, targetBtn, labels);
         gDLGLastLongPressLog = [NSString stringWithFormat:
@@ -932,7 +940,7 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         gr.state == UIGestureRecognizerStateCancelled ||
         gr.state == UIGestureRecognizerStateFailed) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
-            @(NSDate.date.timeIntervalSince1970 + 1.0),
+            @(NSDate.date.timeIntervalSince1970 + 2.5),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
         if (tbc && [tbc respondsToSelector:resetSel]) {
