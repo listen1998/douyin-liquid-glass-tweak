@@ -1972,15 +1972,6 @@ static void hook_updateBottomTabSeparatorLineHidden(UIViewController *self, SEL 
 @end
 
 void DLG_InstallDouyinTabBarAdapter(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIWindow *w = UIApplication.sharedApplication.keyWindow;
-        if (!w) return;
-        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[DLGDebugPanel shared] action:@selector(handle:)];
-        lp.numberOfTouchesRequired = 3;
-        lp.minimumPressDuration = 0.8;
-        lp.cancelsTouchesInView = NO;
-        [w addGestureRecognizer:lp];
-    });
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
 
