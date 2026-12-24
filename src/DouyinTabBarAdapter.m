@@ -887,14 +887,21 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             [tbc respondsToSelector:canSel]) {
             canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
         }
-        gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:@" canHandle=%d", canHandle ? 1 : 0];
+        if (gr.state == UIGestureRecognizerStateBegan) {
+            gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:@" canHandle=%d", canHandle ? 1 : 0];
+        }
         if (canHandle && gr.state == UIGestureRecognizerStateBegan) {
             // Popover anchors to the original button; host may skip presenting
             // when anchor chain is hidden (朋友/商城 switcher). Unhide for session.
             gDLGAnchorVisible = YES;
-            // alpha 0.01: anchor chain visible to host, invisible under glass.
-            targetBtn.hidden = NO; targetBtn.alpha = 0.01;
-            hostBar.hidden = NO; hostBar.alpha = 0.01;
+            // Anchor fully visible (host may check alpha), content hidden
+            // so nothing overlaps the glass bar visually.
+            targetBtn.hidden = NO; targetBtn.alpha = 1.0;
+            hostBar.hidden = NO; hostBar.alpha = 1.0;
+            for (UIView *sub in targetBtn.subviews) sub.alpha = 0.0;
+            for (UIView *sub in hostBar.subviews) {
+                if (sub != targetBtn) sub.alpha = 0.0;
+            }
         }
         if (canHandle) {
             DLGProxyLongPressRecognizer *proxy =
@@ -910,6 +917,15 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             proxy.proxyLocationInWindow = [gr locationInView:nil];
             ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, proxy);
             fired = YES;
+            if (gr.state == UIGestureRecognizerStateBegan ||
+                gr.state == UIGestureRecognizerStateEnded) {
+                CGPoint inBtn = [proxy locationInView:targetBtn];
+                UIViewController *pres = tbc.presentedViewController;
+                gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:
+                    @" state=%ld inBtn=(%.0f,%.0f) presented=%@",
+                    (long)gr.state, inBtn.x, inBtn.y,
+                    pres ? NSStringFromClass([pres class]) : @"nil"];
+            }
         }
     }
     if (gr.state == UIGestureRecognizerStateEnded ||
@@ -920,7 +936,13 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
         if (tbc && [tbc respondsToSelector:resetSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(tbc, resetSel, targetBtn);
+            __weak UIViewController *weakTBC = tbc;
+            __weak UIView *weakBtn = targetBtn;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIViewController *c = weakTBC; UIView *b = weakBtn;
+                if (c && b) ((void (*)(id, SEL, id))objc_msgSend)(c, resetSel, b);
+            });
         }
         __weak UIView *weakBar = hostBar;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
