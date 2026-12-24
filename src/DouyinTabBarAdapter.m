@@ -272,6 +272,7 @@ static void DLG_CollectLabelViews(UIView *view, NSMutableArray<UILabel *> *out) 
     if ([view isKindOfClass:[UILabel class]]) [out addObject:(UILabel *)view];
     for (UIView *sub in view.subviews) DLG_CollectLabelViews(sub, out);
 }
+static BOOL gDLGAnchorVisible = NO;
 static NSString *DLG_BestLabelText(UIView *btn) {
     if (!btn) return nil;
     NSMutableArray<UILabel *> *labels = [NSMutableArray array];
