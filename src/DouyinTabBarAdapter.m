@@ -7,7 +7,6 @@
 NSString * const DLGConfigEnabledKey   = @"com.dlg.enabled";
 NSString * const DLGConfigThemeModeKey = @"com.dlg.themeMode";
 
-static const NSInteger DLGNativeTabBarTag = 0x444C4701;
 static const void *kDLGNativeTabBarKey    = &kDLGNativeTabBarKey;
 static const void *kDLGNativeDelegateKey  = &kDLGNativeDelegateKey;
 static const void *kDLGSavedStateKey      = &kDLGSavedStateKey;
