@@ -1096,6 +1096,8 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             lp.minimumPressDuration = 0.45;
             lp.cancelsTouchesInView = NO;
             lp.delegate = delegate;
+            lp.numberOfTouchesRequired = 1;
+            lp.cancelsTouchesInView = NO;
             [nativeBar addGestureRecognizer:lp];
 
             objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nativeBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
