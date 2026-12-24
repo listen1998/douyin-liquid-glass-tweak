@@ -7,7 +7,7 @@ ARCH       ?= arm64
 all: build
 
 build:
-	@TWEAK_NAME="$(TWEAK_NAME)" MIN_IOS="$(MIN_IOS)" ARCH="$(ARCH)" ./scripts/build.sh
+	@TWEAK_NAME="$(TWEAK_NAME)" MIN_IOS="$(MIN_IOS)" ARCH="$(ARCH)" sh scripts/build.sh
 
 inspect:
 	@if [ -z "$(IPA)" ]; then echo "用法: make inspect IPA=/path/to/app.ipa"; exit 1; fi
