@@ -1519,7 +1519,14 @@ static void DLG_CleanProgressContainerView(UIView *v) {
             sub.layer.borderWidth = 0.0f;
         }
         for (CALayer *sl in sub.layer.sublayers) {
-            if ([sl isKindOfClass:[CAGradientLayer class]]) ((CAGradientLayer *)sl).colors = @[];
+            if ([sl isKindOfClass:[CAGradientLayer class]]) {
+                ((CAGradientLayer *)sl).colors = @[];
+            } else if (sl.bounds.size.width > 100.0 && sl.bounds.size.height <= 6.0) {
+                // Full-width track layer: transparent background, keep fill.
+                sl.backgroundColor = NULL;
+                sl.shadowOpacity = 0.0f;
+                sl.borderWidth = 0.0f;
+            }
         }
         [pq addObjectsFromArray:sub.subviews];
     }
