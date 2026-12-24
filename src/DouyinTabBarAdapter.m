@@ -442,6 +442,37 @@ static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
 }
 
 
+
+// Home icon matching candidate 2: plain house, no chimney/eaves.
+static UIImage *DLG_HomeIcon(BOOL selected) {
+    CGSize size = CGSizeMake(28, 28);
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    [[UIColor blackColor] set];
+    UIBezierPath *house = [UIBezierPath bezierPath];
+    [house moveToPoint:CGPointMake(14, 3.5)];
+    [house addLineToPoint:CGPointMake(24.5, 12.8)];
+    [house addLineToPoint:CGPointMake(22.2, 12.8)];
+    [house addLineToPoint:CGPointMake(22.2, 24.5)];
+    [house addLineToPoint:CGPointMake(16.8, 24.5)];
+    [house addLineToPoint:CGPointMake(16.8, 17.5)];
+    [house addLineToPoint:CGPointMake(11.2, 17.5)];
+    [house addLineToPoint:CGPointMake(11.2, 24.5)];
+    [house addLineToPoint:CGPointMake(5.8, 24.5)];
+    [house addLineToPoint:CGPointMake(5.8, 12.8)];
+    [house addLineToPoint:CGPointMake(3.5, 12.8)];
+    [house closePath];
+    if (selected) {
+        [house fill];
+    } else {
+        house.lineWidth = 1.9;
+        house.lineJoinStyle = kCGLineJoinRound;
+        [house stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -449,7 +480,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        name = selected ? @"house.fill" : @"house";
+        return DLG_HomeIcon(selected);
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
