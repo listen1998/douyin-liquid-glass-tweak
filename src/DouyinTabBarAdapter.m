@@ -892,8 +892,9 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             // Popover anchors to the original button; host may skip presenting
             // when anchor chain is hidden (朋友/商城 switcher). Unhide for session.
             gDLGAnchorVisible = YES;
-            targetBtn.hidden = NO; targetBtn.alpha = 1.0;
-            hostBar.hidden = NO; hostBar.alpha = 1.0;
+            // alpha 0.01: anchor chain visible to host, invisible under glass.
+            targetBtn.hidden = NO; targetBtn.alpha = 0.01;
+            hostBar.hidden = NO; hostBar.alpha = 0.01;
         }
         if (canHandle) {
             DLGProxyLongPressRecognizer *proxy =
