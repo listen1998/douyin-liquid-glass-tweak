@@ -314,10 +314,16 @@ NSString *DLG_ButtonDiagnostics(UIView *bar) {
         UIView *b = buttons[i];
         NSMutableArray<NSString *> *labels = [NSMutableArray array];
         DLG_CollectLabels(b, b, labels);
-        [lines addObject:[NSString stringWithFormat:@"btn[%lu] %@ frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d a=%.2f labels=[%@]",
+        id typeV=nil,indexV=nil,statusV=nil,contentV=nil;
+        @try { typeV=[b valueForKey:@"type"]; } @catch (__unused NSException *e) {}
+        @try { indexV=[b valueForKey:@"index"]; } @catch (__unused NSException *e) {}
+        @try { statusV=[b valueForKey:@"status"]; } @catch (__unused NSException *e) {}
+        @try { contentV=[b valueForKey:@"contentType"]; } @catch (__unused NSException *e) {}
+        [lines addObject:[NSString stringWithFormat:@"btn[%lu] %@ frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d a=%.2f type=%@ index=%@ status=%@ contentType=%@ labels=[%@]",
             (unsigned long)i, NSStringFromClass([b class]),
             b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height,
-            b.hidden ? 1 : 0, b.alpha, [labels componentsJoinedByString:@", "]]];
+            b.hidden ? 1 : 0, b.alpha, typeV ?: @"?", indexV ?: @"?", statusV ?: @"?", contentV ?: @"?",
+            [labels componentsJoinedByString:@", "]]];
     }
     return [lines componentsJoinedByString:@"\n"];
 }
@@ -851,52 +857,11 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     CGPoint pt = [gr locationInView:nativeView];
     NSInteger matchedIdx = NSNotFound;
 
-    NSMutableArray<UIView *> *tabBtns = [NSMutableArray array];
-    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeView];
-    while (q.count > 0 && tabBtns.count < 16) {
-        UIView *v = q.firstObject;
-        [q removeObjectAtIndex:0];
-        NSString *clsName = NSStringFromClass([v class]);
-        if ([clsName containsString:@"_UITabButton"]) {
-            [tabBtns addObject:v];
-            continue;
-        }
-        [q addObjectsFromArray:v.subviews];
-    }
-    if (tabBtns.count >= buttons.count) {
-        [tabBtns sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-            CGRect fa = [a convertRect:a.bounds toView:nativeView];
-            CGRect fb = [b convertRect:b.bounds toView:nativeView];
-            if (fa.origin.x < fb.origin.x) return NSOrderedAscending;
-            if (fa.origin.x > fb.origin.x) return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-        // The native bar hierarchy holds two sets of _UITabButtons at the
-        // same x positions; dedupe or index mapping crosses buttons.
-        NSMutableArray<UIView *> *uniqueTabBtns = [NSMutableArray array];
-        for (UIView *button in tabBtns) {
-            CGFloat x = [button convertRect:button.bounds toView:nativeView].origin.x;
-            BOOL duplicate = NO;
-            for (UIView *kept in uniqueTabBtns) {
-                CGFloat keptX = [kept convertRect:kept.bounds toView:nativeView].origin.x;
-                if (fabs(keptX - x) < 1) { duplicate = YES; break; }
-            }
-            if (!duplicate) [uniqueTabBtns addObject:button];
-        }
-        tabBtns = uniqueTabBtns;
-        CGFloat bestDist = CGFLOAT_MAX;
-        for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
-            CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
-            CGFloat d = fabs(CGRectGetMidX(bf) - pt.x);
-            if (d < bestDist) { bestDist = d; matchedIdx = (NSInteger)i; }
-        }
-    }
-
-    if (matchedIdx == NSNotFound && nativeView.bounds.size.width > 1.0) {
+    // Native _UITabButton sets are incomplete and offset (report: pt.x=127
+    // matched plus); items are equal width, so match proportionally.
+    if (nativeView.bounds.size.width > 1.0) {
         NSInteger est = (NSInteger)floor((pt.x / nativeView.bounds.size.width) * (CGFloat)buttons.count);
-        if (est >= 0 && est < (NSInteger)buttons.count) {
-            matchedIdx = est;
-        }
+        if (est >= 0 && est < (NSInteger)buttons.count) matchedIdx = est;
     }
     if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
 
