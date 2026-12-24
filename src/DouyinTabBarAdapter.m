@@ -1152,7 +1152,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 UITabBarItem *item = nil;
                 if (DLG_IsPlusButton(btn)) {
                     BOOL extracted = NO;
-                    BOOL extracted = NO;
+                    extracted = NO;
                     UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
                     item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
