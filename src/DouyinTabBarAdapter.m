@@ -1613,6 +1613,7 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
 }
 
 static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.layout")) { if (gOrigInteractionViewDidLayout) gOrigInteractionViewDidLayout(self, _cmd); return; }
     DLG_RunOverlayLayoutHook(self, _cmd, gOrigInteractionViewDidLayout, YES);
 }
 
