@@ -1046,6 +1046,7 @@ static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
     if (!DLG_DebugGroupEnabled(@"dlg.debug.sync")) return;
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.native")) { DLG_RemoveAdapterFromBar(bar); return; }
     static NSTimeInterval lastApply = 0;
     NSTimeInterval nowApply = NSDate.date.timeIntervalSince1970;
     if (objc_getAssociatedObject(bar, kDLGNativeTabBarKey) &&
@@ -1162,7 +1163,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
                 plusOverlay.frame = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
                                                targetFrame.origin.y, itemW, 56.0);
-                plusOverlay.hidden = NO;
+                plusOverlay.hidden = !DLG_DebugGroupEnabled(@"dlg.debug.plus");
                 if (plusOverlay.superview != hostContainer) {
                     [hostContainer addSubview:plusOverlay];
                 } else {
@@ -1370,6 +1371,7 @@ static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
 }
 
 static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
+    if (!DLG_DebugGroupEnabled(@"dlg.debug.feedframe")) { if (gOrigFeedSetFrame) gOrigFeedSetFrame(self, _cmd, frame); return; }
     CGRect target = frame;
     if (DLG_ShouldExtendFeedFrame(target, self.superview)) {
         CGFloat diff = self.superview.bounds.size.height - target.size.height;
