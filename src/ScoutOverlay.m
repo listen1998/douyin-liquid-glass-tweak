@@ -455,6 +455,8 @@ static NSString *DLG_BuildOneShotReport(UIWindow *window, UIView * _Nullable tar
                     }
                 }
             }
+            [lines addObject:[NSString stringWithFormat:@"=== 按钮诊断 ===\n%@\nlastLongPress: %@",
+                              DLG_ButtonDiagnostics(normalBar), DLG_LastLongPressLog()]];
             @try {
                 id prog = [normalBar valueForKey:@"awe_lightModeProgress"];
                 id del = [normalBar valueForKey:@"tabBarDelegate"];

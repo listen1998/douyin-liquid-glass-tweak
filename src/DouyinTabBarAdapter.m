@@ -265,6 +265,63 @@ static NSString *DLG_FirstLabelText(UIView *view) {
     return view ? DLG_FirstLabelTextImpl(view, view) : nil;
 }
 
+// Diagnostic: last long-press dispatch, surfaced in the scout report.
+static NSString *gDLGLastLongPressLog = nil;
+NSString *DLG_LastLongPressLog(void) { return gDLGLastLongPressLog ?: @"(none)"; }
+
+// All labels inside a button with geometry, for the scout report.
+static void DLG_CollectLabels(UIView *view, UIView *root, NSMutableArray<NSString *> *out) {
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *lbl = (UILabel *)view;
+        NSString *t = lbl.text.length ? lbl.text : lbl.attributedText.string;
+        if (t.length) {
+            CGRect f = [lbl convertRect:lbl.bounds toView:root];
+            [out addObject:[NSString stringWithFormat:@"%@(x=%.0f y=%.0f w=%.0f h=%.0f a=%.2f%@)",
+                t, f.origin.x, f.origin.y, f.size.width, f.size.height,
+                lbl.alpha, lbl.hidden ? @" HID" : @""]];
+        }
+    }
+    for (UIView *sub in view.subviews) DLG_CollectLabels(sub, root, out);
+}
+// Pick the label actually shown: inside button bounds, visible, nearest centre.
+// Switchable buttons (朋友/商城) carry both labels; first-in-tree can be the hidden one.
+static void DLG_CollectLabelViews(UIView *view, NSMutableArray<UILabel *> *out) {
+    if ([view isKindOfClass:[UILabel class]]) [out addObject:(UILabel *)view];
+    for (UIView *sub in view.subviews) DLG_CollectLabelViews(sub, out);
+}
+static NSString *DLG_BestLabelText(UIView *btn) {
+    if (!btn) return nil;
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    DLG_CollectLabelViews(btn, labels);
+    UILabel *best = nil; CGFloat bestScore = -1;
+    CGPoint centre = CGPointMake(CGRectGetMidX(btn.bounds), CGRectGetMidY(btn.bounds));
+    for (UILabel *lbl in labels) {
+        NSString *t = lbl.text.length ? lbl.text : lbl.attributedText.string;
+        if (!t.length || lbl.hidden || lbl.alpha <= 0.05) continue;
+        CGRect f = [lbl convertRect:lbl.bounds toView:btn];
+        if (!CGRectIntersectsRect(f, btn.bounds)) continue;
+        CGFloat dx = CGRectGetMidX(f) - centre.x, dy = CGRectGetMidY(f) - centre.y;
+        CGFloat score = lbl.alpha * 1000.0 - sqrt(dx*dx + dy*dy);
+        if (score > bestScore) { bestScore = score; best = lbl; }
+    }
+    if (best) return best.text.length ? best.text : best.attributedText.string;
+    return DLG_FirstLabelText(btn);
+}
+NSString *DLG_ButtonDiagnostics(UIView *bar) {
+    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        UIView *b = buttons[i];
+        NSMutableArray<NSString *> *labels = [NSMutableArray array];
+        DLG_CollectLabels(b, b, labels);
+        [lines addObject:[NSString stringWithFormat:@"btn[%lu] %@ frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d a=%.2f labels=[%@]",
+            (unsigned long)i, NSStringFromClass([b class]),
+            b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height,
+            b.hidden ? 1 : 0, b.alpha, [labels componentsJoinedByString:@", "]]];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 static BOOL DLG_IsPlusButton(UIView *btn) {
     if (!btn) return NO;
     NSString *clsName = NSStringFromClass([btn class]);
@@ -827,12 +884,11 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             if (!duplicate) [uniqueTabBtns addObject:button];
         }
         tabBtns = uniqueTabBtns;
+        CGFloat bestDist = CGFLOAT_MAX;
         for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
             CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
-            if (CGRectContainsPoint(CGRectInset(bf, -6.0, -10.0), pt)) {
-                matchedIdx = (NSInteger)i;
-                break;
-            }
+            CGFloat d = fabs(CGRectGetMidX(bf) - pt.x);
+            if (d < bestDist) { bestDist = d; matchedIdx = (NSInteger)i; }
         }
     }
 
@@ -845,6 +901,15 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
 
     UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        NSMutableArray<NSString *> *labels = [NSMutableArray array];
+        DLG_CollectLabels(targetBtn, targetBtn, labels);
+        gDLGLastLongPressLog = [NSString stringWithFormat:
+            @"matchedIdx=%ld buttons=%lu target=%@ labels=[%@] pt=(%.0f,%.0f)",
+            (long)matchedIdx, (unsigned long)buttons.count,
+            NSStringFromClass([targetBtn class]),
+            [labels componentsJoinedByString:@", "], pt.x, pt.y];
+    }
     BOOL fired = NO;
 
     UITabBarController *tbc = DLG_FindOwningTabBarController(hostBar);
@@ -1046,7 +1111,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else {
-                    NSString *title = DLG_FirstLabelText(btn) ?: @"";
+                    NSString *title = DLG_BestLabelText(btn) ?: @"";
                     item = [[UITabBarItem alloc] initWithTitle:title
                                                          image:DLG_SymbolForDouyinTabTitle(title, NO)
                                                  selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
@@ -1091,7 +1156,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 continue;
             }
 
-            NSString *title = DLG_FirstLabelText(btn);
+            NSString *title = DLG_BestLabelText(btn);
             if (title.length > 0 && ![item.title isEqualToString:title]) {
                 item.title = title;
                 item.image = DLG_SymbolForDouyinTabTitle(title, NO);

@@ -14,5 +14,7 @@ void DLG_InstallDouyinTabBarAdapter(void);
 
 /// 立即刷新当前窗口中的 AWENormalModeTabBar 样式（切换开关/主题时调用）。
 void DLG_RefreshAllDouyinTabBars(void);
+NSString *DLG_LastLongPressLog(void);
+NSString *DLG_ButtonDiagnostics(UIView *bar);
 
 NS_ASSUME_NONNULL_END
