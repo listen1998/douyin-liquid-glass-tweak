@@ -1121,7 +1121,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
                 BOOL extracted = NO;
                 UIImage *plusImg = DLG_ExtractPlusImage(btnsNow[plusIdx], &extracted);
-                if (extracted && plusImg) plusImageView.image = plusImg;
+                if (plusImg) plusImageView.image = plusImg; // fallback included, never blank
                 CGFloat itemW0 = targetFrame.size.width / (CGFloat)btnsNow.count;
                 CGSize imgSize = plusImageView.image.size;
                 if (imgSize.width < 10) imgSize = CGSizeMake(44, 28);
