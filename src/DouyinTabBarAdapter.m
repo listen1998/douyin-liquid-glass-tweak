@@ -390,6 +390,13 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
         @try {
             if (wasHidden) plusBtn.hidden = NO;
             if (wasAlpha < 0.99) plusBtn.alpha = 1.0;
+            NSMutableArray<UIView *> *aq = [NSMutableArray arrayWithArray:plusBtn.subviews];
+            while (aq.count > 0) {
+                UIView *av = aq.firstObject; [aq removeObjectAtIndex:0];
+                if (av.alpha < 0.99) av.alpha = 1.0;
+                if (av.hidden) av.hidden = NO;
+                [aq addObjectsFromArray:av.subviews];
+            }
 
             CGRect iconRect = CGRectZero;
             BOOL hasRect = DLG_CollectVisualIconRect(plusBtn, plusBtn, &iconRect, 0);
@@ -480,23 +487,28 @@ static UIImage *DLG_DrawnHomeIcon(BOOL selected) {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     [[UIColor blackColor] set];
     UIBezierPath *house = [UIBezierPath bezierPath];
-    [house moveToPoint:CGPointMake(14, 3)];
-    [house addLineToPoint:CGPointMake(25, 12.5)];
-    [house addLineToPoint:CGPointMake(22.5, 12.5)];
-    [house addLineToPoint:CGPointMake(22.5, 24)];
-    [house addLineToPoint:CGPointMake(17, 24)];
-    [house addLineToPoint:CGPointMake(17, 17.5)];
-    [house addLineToPoint:CGPointMake(11, 17.5)];
-    [house addLineToPoint:CGPointMake(11, 24)];
-    [house addLineToPoint:CGPointMake(5.5, 24)];
-    [house addLineToPoint:CGPointMake(5.5, 12.5)];
-    [house addLineToPoint:CGPointMake(3, 12.5)];
+    [house moveToPoint:CGPointMake(14, 3.5)];
+    [house addQuadCurveToPoint:CGPointMake(24.5, 12.5) controlPoint:CGPointMake(19.5, 7.5)];
+    [house addQuadCurveToPoint:CGPointMake(22.3, 13.2) controlPoint:CGPointMake(24.8, 13.4)];
+    [house addLineToPoint:CGPointMake(22.3, 22.8)];
+    [house addQuadCurveToPoint:CGPointMake(20.8, 24.3) controlPoint:CGPointMake(22.3, 24.3)];
+    [house addLineToPoint:CGPointMake(17.2, 24.3)];
+    [house addLineToPoint:CGPointMake(17.2, 18.2)];
+    [house addQuadCurveToPoint:CGPointMake(14, 16.2) controlPoint:CGPointMake(14, 16.8)];
+    [house addQuadCurveToPoint:CGPointMake(10.8, 18.2) controlPoint:CGPointMake(14, 16.8)];
+    [house addLineToPoint:CGPointMake(10.8, 24.3)];
+    [house addLineToPoint:CGPointMake(7.2, 24.3)];
+    [house addQuadCurveToPoint:CGPointMake(5.7, 22.8) controlPoint:CGPointMake(5.7, 24.3)];
+    [house addLineToPoint:CGPointMake(5.7, 13.2)];
+    [house addQuadCurveToPoint:CGPointMake(3.5, 12.5) controlPoint:CGPointMake(3.2, 13.4)];
+    [house addQuadCurveToPoint:CGPointMake(14, 3.5) controlPoint:CGPointMake(8.5, 7.5)];
     [house closePath];
     if (selected) {
         [house fill];
     } else {
-        house.lineWidth = 1.8;
+        house.lineWidth = 2.0;
         house.lineJoinStyle = kCGLineJoinRound;
+        house.lineCapStyle = kCGLineCapRound;
         [house stroke];
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
@@ -1556,10 +1568,15 @@ static void DLG_CleanProgressContainerView(UIView *v) {
         [pq removeObjectAtIndex:0];
         pVisited++;
         if (sub.bounds.size.height <= 6.0 && sub.bounds.size.width > 100.0) {
+            sub.hidden = YES;
+            sub.alpha = 0.0;
             if (!DLG_ColorIsClear(sub.backgroundColor)) sub.backgroundColor = [UIColor clearColor];
             if (sub.layer.backgroundColor != NULL) sub.layer.backgroundColor = NULL;
             sub.layer.shadowOpacity = 0.0f;
             sub.layer.borderWidth = 0.0f;
+        }
+        for (CALayer *sl in sub.layer.sublayers) {
+            if ([sl isKindOfClass:[CAGradientLayer class]]) sl.hidden = YES;
         }
         [pq addObjectsFromArray:sub.subviews];
     }
