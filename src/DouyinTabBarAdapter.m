@@ -780,6 +780,7 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 
 static const void *kDLGProxyRecognizerKey = &kDLGProxyRecognizerKey;
 static const void *kDLGSuppressTapUntilKey = &kDLGSuppressTapUntilKey;
+static const void *kDLGSuppressTapIdxKey = &kDLGSuppressTapIdxKey;
 
 @implementation DLGNativeTabBarDelegate
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -805,7 +806,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
     NSNumber *suppressUntil = objc_getAssociatedObject(hostBar, kDLGSuppressTapUntilKey);
-    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue) {
+    NSNumber *suppressIdx = objc_getAssociatedObject(hostBar, kDLGSuppressTapIdxKey);
+    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue &&
+        suppressIdx && item.tag == suppressIdx.integerValue) {
         NSNumber *lastIdx = objc_getAssociatedObject(hostBar, kDLGLastNormalIdxKey);
         NSInteger restore = lastIdx ? [lastIdx integerValue] : 0;
         if (restore >= 0 && restore < (NSInteger)tabBar.items.count) {
@@ -911,6 +914,8 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
             @(NSDate.date.timeIntervalSince1970 + 2.5),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapIdxKey, @(matchedIdx),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     BOOL fired = NO;
 
@@ -956,7 +961,7 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         gr.state == UIGestureRecognizerStateCancelled ||
         gr.state == UIGestureRecognizerStateFailed) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
-            @(NSDate.date.timeIntervalSince1970 + 2.5),
+            @(NSDate.date.timeIntervalSince1970 + 0.3),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
         if (tbc && [tbc respondsToSelector:resetSel]) {
