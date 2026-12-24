@@ -1508,15 +1508,13 @@ static void DLG_CleanProgressContainerView(UIView *v) {
         [pq removeObjectAtIndex:0];
         pVisited++;
         if (sub.bounds.size.height <= 6.0 && sub.bounds.size.width > 100.0) {
-            sub.hidden = YES;
-            sub.alpha = 0.0;
             if (!DLG_ColorIsClear(sub.backgroundColor)) sub.backgroundColor = [UIColor clearColor];
             if (sub.layer.backgroundColor != NULL) sub.layer.backgroundColor = NULL;
             sub.layer.shadowOpacity = 0.0f;
             sub.layer.borderWidth = 0.0f;
         }
         for (CALayer *sl in sub.layer.sublayers) {
-            if ([sl isKindOfClass:[CAGradientLayer class]]) sl.hidden = YES;
+            if ([sl isKindOfClass:[CAGradientLayer class]]) ((CAGradientLayer *)sl).colors = @[];
         }
         [pq addObjectsFromArray:sub.subviews];
     }
