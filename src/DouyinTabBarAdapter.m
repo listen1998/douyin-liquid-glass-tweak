@@ -216,7 +216,17 @@ static NSArray<UIView *> *DLG_OrderedTabButtons(UIView *bar) {
                         [filtered addObject:(UIView *)item];
                     }
                 }
-                if (filtered.count > 0) return filtered;
+                if (filtered.count > 0) {
+                    // tabBarButtons order need not match visual order;
+                    // sort by x so index mapping cannot cross buttons.
+                    [filtered sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+                        CGFloat ax = a.frame.origin.x, bx = b.frame.origin.x;
+                        if (ax < bx) return NSOrderedAscending;
+                        if (ax > bx) return NSOrderedDescending;
+                        return NSOrderedSame;
+                    }];
+                    return filtered;
+                }
             }
         }
     } @catch (NSException * __unused ex) {
@@ -255,6 +265,32 @@ static NSString *DLG_FirstLabelText(UIView *view) {
     return view ? DLG_FirstLabelTextImpl(view, view) : nil;
 }
 
+
+// Pick the label actually shown: inside button bounds, visible, nearest centre.
+// Switchable buttons (朋友/商城) carry both labels; first-in-tree can be the hidden one.
+static void DLG_CollectLabelViews(UIView *view, NSMutableArray<UILabel *> *out) {
+    if ([view isKindOfClass:[UILabel class]]) [out addObject:(UILabel *)view];
+    for (UIView *sub in view.subviews) DLG_CollectLabelViews(sub, out);
+}
+static BOOL gDLGAnchorVisible = NO;
+static NSString *DLG_BestLabelText(UIView *btn) {
+    if (!btn) return nil;
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    DLG_CollectLabelViews(btn, labels);
+    UILabel *best = nil; CGFloat bestScore = -1;
+    CGPoint centre = CGPointMake(CGRectGetMidX(btn.bounds), CGRectGetMidY(btn.bounds));
+    for (UILabel *lbl in labels) {
+        NSString *t = lbl.text.length ? lbl.text : lbl.attributedText.string;
+        if (!t.length || lbl.hidden || lbl.alpha <= 0.05) continue;
+        CGRect f = [lbl convertRect:lbl.bounds toView:btn];
+        if (!CGRectIntersectsRect(f, btn.bounds)) continue;
+        CGFloat dx = CGRectGetMidX(f) - centre.x, dy = CGRectGetMidY(f) - centre.y;
+        CGFloat score = lbl.alpha * 1000.0 - sqrt(dx*dx + dy*dy);
+        if (score > bestScore) { bestScore = score; best = lbl; }
+    }
+    if (best) return best.text.length ? best.text : best.attributedText.string;
+    return DLG_FirstLabelText(btn);
+}
 static BOOL DLG_IsPlusButton(UIView *btn) {
     if (!btn) return NO;
     NSString *clsName = NSStringFromClass([btn class]);
@@ -316,13 +352,20 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
         @try {
             if (wasHidden) plusBtn.hidden = NO;
             if (wasAlpha < 0.99) plusBtn.alpha = 1.0;
+            NSMutableArray<UIView *> *aq = [NSMutableArray arrayWithArray:plusBtn.subviews];
+            while (aq.count > 0) {
+                UIView *av = aq.firstObject; [aq removeObjectAtIndex:0];
+                if (av.alpha < 0.99) av.alpha = 1.0;
+                if (av.hidden) av.hidden = NO;
+                [aq addObjectsFromArray:av.subviews];
+            }
 
             CGRect iconRect = CGRectZero;
             BOOL hasRect = DLG_CollectVisualIconRect(plusBtn, plusBtn, &iconRect, 0);
             if (hasRect && iconRect.size.width >= 14.0 && iconRect.size.height >= 12.0) {
                 iconRect = CGRectIntersection(plusBtn.bounds, CGRectInset(iconRect, -1.0, -1.0));
-                CGSize maxTarget = CGSizeMake(40.0, 30.0);
-                CGFloat scale = MIN(1.0, MIN(maxTarget.width / iconRect.size.width, maxTarget.height / iconRect.size.height));
+                CGSize maxTarget = CGSizeMake(48.0, 34.0);
+                CGFloat scale = MIN(1.25, MIN(maxTarget.width / iconRect.size.width, maxTarget.height / iconRect.size.height));
                 CGSize outSize = CGSizeMake(ceil(iconRect.size.width * scale), ceil(iconRect.size.height * scale));
                 if (outSize.width >= 14.0 && outSize.height >= 12.0) {
                     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
@@ -376,6 +419,60 @@ static NSString *DLG_ReadBadgeValue(UIView *button) {
     return nil;
 }
 
+
+// Titles follow system language (Apple locale), keyed by host title.
+static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
+    NSString *lang = NSLocale.preferredLanguages.firstObject ?: @"zh-Hans";
+    NSDictionary *table = nil;
+    if ([lang hasPrefix:@"zh-Hant"] || [lang hasPrefix:@"zh-TW"] || [lang hasPrefix:@"zh-HK"]) {
+        table = @{@"首页":@"首頁", @"朋友":@"朋友", @"商城":@"商城", @"消息":@"訊息", @"我":@"我", @"关注":@"關注", @"同城":@"同城"};
+    } else if ([lang hasPrefix:@"zh"]) {
+        return hostTitle;
+    } else if ([lang hasPrefix:@"ja"]) {
+        table = @{@"首页":@"ホーム", @"朋友":@"友達", @"商城":@"ショップ", @"消息":@"受信箱", @"我":@"プロフィール", @"关注":@"フォロー中", @"同城":@"近く"};
+    } else if ([lang hasPrefix:@"ko"]) {
+        table = @{@"首页":@"홈", @"朋友":@"친구", @"商城":@"샵", @"消息":@"받은편지함", @"我":@"프로필", @"关注":@"팔로잉", @"同城":@"근처"};
+    } else {
+        table = @{@"首页":@"Home", @"朋友":@"Friends", @"商城":@"Shop", @"消息":@"Inbox", @"我":@"Profile", @"关注":@"Following", @"同城":@"Nearby", @"推荐":@"For You", @"精选":@"Explore", @"热点":@"Trending"};
+    }
+    for (NSString *key in table) {
+        if ([hostTitle containsString:key]) return table[key];
+    }
+    return hostTitle;
+}
+
+
+
+// Home icon matching candidate 2: plain house, no chimney/eaves.
+static UIImage *DLG_HomeIcon(BOOL selected) {
+    CGSize size = CGSizeMake(28, 28);
+    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
+    [[UIColor blackColor] set];
+    UIBezierPath *house = [UIBezierPath bezierPath];
+    [house moveToPoint:CGPointMake(14, 3.5)];
+    [house addLineToPoint:CGPointMake(24.5, 12.8)];
+    [house addLineToPoint:CGPointMake(22.2, 12.8)];
+    [house addLineToPoint:CGPointMake(22.2, 24.5)];
+    [house addLineToPoint:CGPointMake(16.8, 24.5)];
+    [house addLineToPoint:CGPointMake(16.8, 17.5)];
+    [house addLineToPoint:CGPointMake(11.2, 17.5)];
+    [house addLineToPoint:CGPointMake(11.2, 24.5)];
+    [house addLineToPoint:CGPointMake(5.8, 24.5)];
+    [house addLineToPoint:CGPointMake(5.8, 12.8)];
+    [house addLineToPoint:CGPointMake(3.5, 12.8)];
+    [house closePath];
+    if (selected) {
+        [house fill];
+    } else {
+        house.lineWidth = 1.9;
+        house.lineJoinStyle = kCGLineJoinRound;
+        [house stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -383,7 +480,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        name = selected ? @"house.fill" : @"house";
+        return DLG_HomeIcon(selected);
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
@@ -663,6 +760,27 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 @property (nonatomic, weak) UIView *hostBar;
 @end
 
+// Proxy long-press recognizer attached to the ORIGINAL Douyin button.
+// The host handler reads recognizer.view/state/location; forwarding our
+// native-bar recognizer gave it the wrong view and coordinates, and
+// only Began was ever sent. This proxy mirrors the full sequence in
+// the original button's coordinate space.
+@interface DLGProxyLongPressRecognizer : UILongPressGestureRecognizer
+@property (nonatomic) UIGestureRecognizerState proxyState;
+@property (nonatomic) CGPoint proxyLocationInWindow;
+@end
+
+@implementation DLGProxyLongPressRecognizer
+- (UIGestureRecognizerState)state { return self.proxyState; }
+- (CGPoint)locationInView:(UIView *)view {
+    if (!view) return self.proxyLocationInWindow;
+    return [view convertPoint:self.proxyLocationInWindow fromView:nil];
+}
+@end
+
+static const void *kDLGProxyRecognizerKey = &kDLGProxyRecognizerKey;
+static const void *kDLGSuppressTapUntilKey = &kDLGSuppressTapUntilKey;
+
 @implementation DLGNativeTabBarDelegate
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
@@ -671,9 +789,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return YES;
 }
 
+- (void)handlePlusOverlayTap:(UIButton *)sender {
+    UIView *hostBar = self.hostBar;
+    if (!hostBar) return;
+    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        if (DLG_IsPlusButton(buttons[i])) {
+            DLG_TriggerDouyinButton(hostBar, buttons[i], buttons, (NSInteger)i);
+            return;
+        }
+    }
+}
+
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
+    NSNumber *suppressUntil = objc_getAssociatedObject(hostBar, kDLGSuppressTapUntilKey);
+    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue) {
+        NSNumber *lastIdx = objc_getAssociatedObject(hostBar, kDLGLastNormalIdxKey);
+        NSInteger restore = lastIdx ? [lastIdx integerValue] : 0;
+        if (restore >= 0 && restore < (NSInteger)tabBar.items.count) {
+            tabBar.selectedItem = tabBar.items[restore];
+        }
+        return; // release tap after a long press must not switch tabs
+    }
 
     NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
     NSInteger idx = item.tag;
@@ -749,7 +888,6 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
 }
 
 - (void)handleNativeTabLongPress:(UILongPressGestureRecognizer *)gr {
-    if (gr.state != UIGestureRecognizerStateBegan) return;
     UIView *hostBar = self.hostBar;
     UIView *nativeView = gr.view;
     if (!hostBar || !nativeView) return;
@@ -760,44 +898,20 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     CGPoint pt = [gr locationInView:nativeView];
     NSInteger matchedIdx = NSNotFound;
 
-    NSMutableArray<UIView *> *tabBtns = [NSMutableArray array];
-    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeView];
-    while (q.count > 0 && tabBtns.count < 16) {
-        UIView *v = q.firstObject;
-        [q removeObjectAtIndex:0];
-        NSString *clsName = NSStringFromClass([v class]);
-        if ([clsName containsString:@"_UITabButton"]) {
-            [tabBtns addObject:v];
-            continue;
-        }
-        [q addObjectsFromArray:v.subviews];
-    }
-    if (tabBtns.count >= buttons.count) {
-        [tabBtns sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-            CGRect fa = [a convertRect:a.bounds toView:nativeView];
-            CGRect fb = [b convertRect:b.bounds toView:nativeView];
-            if (fa.origin.x < fb.origin.x) return NSOrderedAscending;
-            if (fa.origin.x > fb.origin.x) return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-        for (NSUInteger i = 0; i < buttons.count && i < tabBtns.count; i++) {
-            CGRect bf = [tabBtns[i] convertRect:tabBtns[i].bounds toView:nativeView];
-            if (CGRectContainsPoint(CGRectInset(bf, -6.0, -10.0), pt)) {
-                matchedIdx = (NSInteger)i;
-                break;
-            }
-        }
-    }
-
-    if (matchedIdx == NSNotFound && nativeView.bounds.size.width > 1.0) {
+    // Native _UITabButton sets are incomplete and offset (report: pt.x=127
+    // matched plus); items are equal width, so match proportionally.
+    if (nativeView.bounds.size.width > 1.0) {
         NSInteger est = (NSInteger)floor((pt.x / nativeView.bounds.size.width) * (CGFloat)buttons.count);
-        if (est >= 0 && est < (NSInteger)buttons.count) {
-            matchedIdx = est;
-        }
+        if (est >= 0 && est < (NSInteger)buttons.count) matchedIdx = est;
     }
     if (matchedIdx < 0 || matchedIdx >= (NSInteger)buttons.count) return;
 
     UIView *targetBtn = buttons[(NSUInteger)matchedIdx];
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
+            @(NSDate.date.timeIntervalSince1970 + 2.5),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     BOOL fired = NO;
 
     UITabBarController *tbc = DLG_FindOwningTabBarController(hostBar);
@@ -805,32 +919,87 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
     SEL handleSel = NSSelectorFromString(@"tabBarButtonHandleLongPress:gestureRecognizer:");
     if (tbc && [tbc respondsToSelector:handleSel]) {
         BOOL canHandle = YES;
-        if ([tbc respondsToSelector:canSel]) {
+        if (gr.state == UIGestureRecognizerStateBegan &&
+            [tbc respondsToSelector:canSel]) {
             canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
         }
+        if (canHandle && gr.state == UIGestureRecognizerStateBegan) {
+            // Popover anchors to the original button; host may skip presenting
+            // when anchor chain is hidden (朋友/商城 switcher). Unhide for session.
+            gDLGAnchorVisible = YES;
+            // Anchor fully visible (host may check alpha), content hidden
+            // so nothing overlaps the glass bar visually.
+            targetBtn.hidden = NO; targetBtn.alpha = 1.0;
+            hostBar.hidden = NO; hostBar.alpha = 1.0;
+            for (UIView *sub in targetBtn.subviews) sub.alpha = 0.0;
+            for (UIView *sub in hostBar.subviews) {
+                if (sub != targetBtn) sub.alpha = 0.0;
+            }
+        }
         if (canHandle) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, gr);
+            DLGProxyLongPressRecognizer *proxy =
+                objc_getAssociatedObject(targetBtn, kDLGProxyRecognizerKey);
+            if (!proxy) {
+                proxy = [[DLGProxyLongPressRecognizer alloc]
+                    initWithTarget:nil action:nil];
+                [targetBtn addGestureRecognizer:proxy];
+                objc_setAssociatedObject(targetBtn, kDLGProxyRecognizerKey, proxy,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            proxy.proxyState = gr.state;
+            proxy.proxyLocationInWindow = [gr locationInView:nil];
+            ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, proxy);
             fired = YES;
         }
     }
+    if (gr.state == UIGestureRecognizerStateEnded ||
+        gr.state == UIGestureRecognizerStateCancelled ||
+        gr.state == UIGestureRecognizerStateFailed) {
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
+            @(NSDate.date.timeIntervalSince1970 + 2.5),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
+        if (tbc && [tbc respondsToSelector:resetSel]) {
+            __weak UIViewController *weakTBC = tbc;
+            __weak UIView *weakBtn = targetBtn;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIViewController *c = weakTBC; UIView *b = weakBtn;
+                if (c && b) ((void (*)(id, SEL, id))objc_msgSend)(c, resetSel, b);
+            });
+        }
+        __weak UIView *weakBar = hostBar;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            gDLGAnchorVisible = NO;
+            UIView *b = weakBar;
+            if (b) {
+                objc_setAssociatedObject(b, kDLGHostWantsHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(b, kDLGHostWantsAlphaKey, @1.0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                DLG_ApplyAdapterToBar(b);
+            }
+        });
+        static const double postEndDelays[5] = { 0.05, 0.15, 0.3, 0.8, 1.5 };
+        DLG_ScheduleSync(hostBar, postEndDelays, 5);
+    }
 
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         fired = DLG_InvokeLongPressRecognizersInView(targetBtn);
     }
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         for (UIView *sub in targetBtn.subviews) {
             if (DLG_InvokeLongPressRecognizersInView(sub)) {
                 fired = YES;
             }
         }
     }
-    if (!fired) {
+    if (!fired && gr.state == UIGestureRecognizerStateBegan) {
         fired = DLG_InvokeDirectSelectorIfVoid(targetBtn, @"onLongPress")
              || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"longPressAction")
              || DLG_InvokeDirectSelectorIfVoid(targetBtn, @"handleLongPress");
     }
 
-    if (fired) {
+    if (fired && gr.state == UIGestureRecognizerStateBegan) {
         UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
         [fb impactOccurred];
         static const double postLongDelays[3] = { 0.10, 0.30, 0.70 };
@@ -881,10 +1050,12 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         BOOL isOnRoot = DLG_IsOnRootTabScreen(bar, tbc);
         UIView *hostContainer = bar.superview;
 
-        DLG_HideOriginalSubviews(bar);
-        if (!bar.hidden) bar.hidden = YES;
-        if (bar.alpha > 0.001) bar.alpha = 0.0;
-        if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
+        if (!gDLGAnchorVisible) {
+            DLG_HideOriginalSubviews(bar);
+            if (!bar.hidden) bar.hidden = YES;
+            if (bar.alpha > 0.001) bar.alpha = 0.0;
+            if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
+        }
 
         UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
         DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
@@ -951,6 +1122,47 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
         DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
 
+        // Transparent overlay over plus item: tap triggers host plus without
+        // native selection, so the glass slider never slides onto it.
+        static const void *kDLGPlusOverlayKey = &kDLGPlusOverlayKey;
+        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+        if (!plusOverlay) {
+            plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
+            plusOverlay.backgroundColor = [UIColor clearColor];
+            [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
+                  forControlEvents:UIControlEventTouchUpInside];
+            objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        {
+            NSArray<UIView *> *btnsNow = DLG_OrderedTabButtons(bar);
+            NSInteger plusIdx = -1;
+            for (NSUInteger i = 0; i < btnsNow.count; i++) {
+                if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
+            }
+            if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
+                CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
+                plusOverlay.frame = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
+                                               targetFrame.origin.y, itemW, 56.0);
+                plusOverlay.hidden = NO;
+                if (plusOverlay.superview != hostContainer) {
+                    [hostContainer addSubview:plusOverlay];
+                } else {
+                    [hostContainer bringSubviewToFront:plusOverlay];
+                }
+            } else {
+                plusOverlay.hidden = YES;
+            }
+        }
+
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+                                      NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+            dispatch_source_set_event_handler(timer, ^{ DLG_RefreshAllDouyinTabBars(); });
+            dispatch_resume(timer);
+        });
         if (!objc_getAssociatedObject(bar, kDLGInitSyncDoneKey)) {
             objc_setAssociatedObject(bar, kDLGInitSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             static const double startupDelays[3] = { 0.40, 1.20, 2.80 };
@@ -971,13 +1183,15 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 UITabBarItem *item = nil;
                 if (DLG_IsPlusButton(btn)) {
                     BOOL extracted = NO;
+                    extracted = NO;
                     UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
                     item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else {
-                    NSString *title = DLG_FirstLabelText(btn) ?: @"";
-                    item = [[UITabBarItem alloc] initWithTitle:title
+                    NSString *title = DLG_BestLabelText(btn) ?: @"";
+                    item = [[UITabBarItem alloc] initWithTitle:DLG_LocalizedTitle(title)
                                                          image:DLG_SymbolForDouyinTabTitle(title, NO)
                                                  selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
                     item.badgeColor = badgeRed;
@@ -1021,9 +1235,10 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 continue;
             }
 
-            NSString *title = DLG_FirstLabelText(btn);
-            if (title.length > 0 && ![item.title isEqualToString:title]) {
-                item.title = title;
+            NSString *title = DLG_BestLabelText(btn);
+            NSString *locTitle = title.length ? DLG_LocalizedTitle(title) : nil;
+            if (locTitle.length > 0 && ![item.title isEqualToString:locTitle]) {
+                item.title = locTitle;
                 item.image = DLG_SymbolForDouyinTabTitle(title, NO);
                 item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES);
             }
@@ -1293,10 +1508,15 @@ static void DLG_CleanProgressContainerView(UIView *v) {
         [pq removeObjectAtIndex:0];
         pVisited++;
         if (sub.bounds.size.height <= 6.0 && sub.bounds.size.width > 100.0) {
+            sub.hidden = YES;
+            sub.alpha = 0.0;
             if (!DLG_ColorIsClear(sub.backgroundColor)) sub.backgroundColor = [UIColor clearColor];
             if (sub.layer.backgroundColor != NULL) sub.layer.backgroundColor = NULL;
             sub.layer.shadowOpacity = 0.0f;
             sub.layer.borderWidth = 0.0f;
+        }
+        for (CALayer *sl in sub.layer.sublayers) {
+            if ([sl isKindOfClass:[CAGradientLayer class]]) sl.hidden = YES;
         }
         [pq addObjectsFromArray:sub.subviews];
     }
@@ -1662,6 +1882,7 @@ static void hook_updateTabBarButtonsAnim(UIView *self, SEL _cmd, id buttons, BOO
 }
 
 static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (gDLGAnchorVisible) { if (gOrigBarSetHidden) gOrigBarSetHidden(self, _cmd, hidden); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsHiddenKey, @(hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -1675,6 +1896,7 @@ static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
 }
 
 static void hook_barSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    if (gDLGAnchorVisible) { if (gOrigBarSetAlpha) gOrigBarSetAlpha(self, _cmd, alpha); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
