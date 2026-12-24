@@ -785,6 +785,7 @@ static const void *kDLGSuppressTapIdxKey = &kDLGSuppressTapIdxKey;
 @implementation DLGNativeTabBarDelegate
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    if ([otherGestureRecognizer isKindOfClass:[UIPinchGestureRecognizer class]]) return YES;
     (void)gestureRecognizer;
     (void)otherGestureRecognizer;
     return YES;
@@ -1594,6 +1595,13 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
 
     if (softenProgress && DLG_IsEnabled() && vc.view.superview) {
         DLG_SoftenProgressTrackInView(vc.view.superview);
+        UIView *sup = vc.view.superview;
+        for (NSNumber *d in @[@0.1, @0.3, @0.6]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (DLG_IsEnabled()) DLG_SoftenProgressTrackInView(sup);
+            });
+        }
     }
 }
 
