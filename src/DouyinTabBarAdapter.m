@@ -265,25 +265,7 @@ static NSString *DLG_FirstLabelText(UIView *view) {
     return view ? DLG_FirstLabelTextImpl(view, view) : nil;
 }
 
-// Diagnostic: last long-press dispatch, surfaced in the scout report.
-static NSString *gDLGLastLongPressLog = nil;
-static BOOL gDLGAnchorVisible = NO;
-NSString *DLG_LastLongPressLog(void) { return gDLGLastLongPressLog ?: @"(none)"; }
 
-// All labels inside a button with geometry, for the scout report.
-static void DLG_CollectLabels(UIView *view, UIView *root, NSMutableArray<NSString *> *out) {
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *lbl = (UILabel *)view;
-        NSString *t = lbl.text.length ? lbl.text : lbl.attributedText.string;
-        if (t.length) {
-            CGRect f = [lbl convertRect:lbl.bounds toView:root];
-            [out addObject:[NSString stringWithFormat:@"%@(x=%.0f y=%.0f w=%.0f h=%.0f a=%.2f%@)",
-                t, f.origin.x, f.origin.y, f.size.width, f.size.height,
-                lbl.alpha, lbl.hidden ? @" HID" : @""]];
-        }
-    }
-    for (UIView *sub in view.subviews) DLG_CollectLabels(sub, root, out);
-}
 // Pick the label actually shown: inside button bounds, visible, nearest centre.
 // Switchable buttons (朋友/商城) carry both labels; first-in-tree can be the hidden one.
 static void DLG_CollectLabelViews(UIView *view, NSMutableArray<UILabel *> *out) {
@@ -308,27 +290,6 @@ static NSString *DLG_BestLabelText(UIView *btn) {
     if (best) return best.text.length ? best.text : best.attributedText.string;
     return DLG_FirstLabelText(btn);
 }
-NSString *DLG_ButtonDiagnostics(UIView *bar) {
-    NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    for (NSUInteger i = 0; i < buttons.count; i++) {
-        UIView *b = buttons[i];
-        NSMutableArray<NSString *> *labels = [NSMutableArray array];
-        DLG_CollectLabels(b, b, labels);
-        id typeV=nil,indexV=nil,statusV=nil,contentV=nil;
-        @try { typeV=[b valueForKey:@"type"]; } @catch (__unused NSException *e) {}
-        @try { indexV=[b valueForKey:@"index"]; } @catch (__unused NSException *e) {}
-        @try { statusV=[b valueForKey:@"status"]; } @catch (__unused NSException *e) {}
-        @try { contentV=[b valueForKey:@"contentType"]; } @catch (__unused NSException *e) {}
-        [lines addObject:[NSString stringWithFormat:@"btn[%lu] %@ frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d a=%.2f type=%@ index=%@ status=%@ contentType=%@ labels=[%@]",
-            (unsigned long)i, NSStringFromClass([b class]),
-            b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height,
-            b.hidden ? 1 : 0, b.alpha, typeV ?: @"?", indexV ?: @"?", statusV ?: @"?", contentV ?: @"?",
-            [labels componentsJoinedByString:@", "]]];
-    }
-    return [lines componentsJoinedByString:@"\n"];
-}
-
 static BOOL DLG_IsPlusButton(UIView *btn) {
     if (!btn) return NO;
     NSString *clsName = NSStringFromClass([btn class]);
@@ -480,42 +441,6 @@ static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
 }
 
 
-// Hand-drawn TikTok-style home icon (filled when selected, outline otherwise).
-static UIImage *DLG_DrawnHomeIcon(BOOL selected) {
-    CGSize size = CGSizeMake(28, 28);
-    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    [[UIColor blackColor] set];
-    UIBezierPath *house = [UIBezierPath bezierPath];
-    [house moveToPoint:CGPointMake(14, 3.5)];
-    [house addQuadCurveToPoint:CGPointMake(24.5, 12.5) controlPoint:CGPointMake(19.5, 7.5)];
-    [house addQuadCurveToPoint:CGPointMake(22.3, 13.2) controlPoint:CGPointMake(24.8, 13.4)];
-    [house addLineToPoint:CGPointMake(22.3, 22.8)];
-    [house addQuadCurveToPoint:CGPointMake(20.8, 24.3) controlPoint:CGPointMake(22.3, 24.3)];
-    [house addLineToPoint:CGPointMake(17.2, 24.3)];
-    [house addLineToPoint:CGPointMake(17.2, 18.2)];
-    [house addQuadCurveToPoint:CGPointMake(14, 16.2) controlPoint:CGPointMake(14, 16.8)];
-    [house addQuadCurveToPoint:CGPointMake(10.8, 18.2) controlPoint:CGPointMake(14, 16.8)];
-    [house addLineToPoint:CGPointMake(10.8, 24.3)];
-    [house addLineToPoint:CGPointMake(7.2, 24.3)];
-    [house addQuadCurveToPoint:CGPointMake(5.7, 22.8) controlPoint:CGPointMake(5.7, 24.3)];
-    [house addLineToPoint:CGPointMake(5.7, 13.2)];
-    [house addQuadCurveToPoint:CGPointMake(3.5, 12.5) controlPoint:CGPointMake(3.2, 13.4)];
-    [house addQuadCurveToPoint:CGPointMake(14, 3.5) controlPoint:CGPointMake(8.5, 7.5)];
-    [house closePath];
-    if (selected) {
-        [house fill];
-    } else {
-        house.lineWidth = 2.0;
-        house.lineJoinStyle = kCGLineJoinRound;
-        house.lineCapStyle = kCGLineCapRound;
-        [house stroke];
-    }
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -523,7 +448,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        return DLG_DrawnHomeIcon(selected);
+        name = selected ? @"house.fill" : @"house";
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
@@ -954,13 +879,6 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
             @(NSDate.date.timeIntervalSince1970 + 2.5),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSMutableArray<NSString *> *labels = [NSMutableArray array];
-        DLG_CollectLabels(targetBtn, targetBtn, labels);
-        gDLGLastLongPressLog = [NSString stringWithFormat:
-            @"matchedIdx=%ld buttons=%lu target=%@ labels=[%@] pt=(%.0f,%.0f)",
-            (long)matchedIdx, (unsigned long)buttons.count,
-            NSStringFromClass([targetBtn class]),
-            [labels componentsJoinedByString:@", "], pt.x, pt.y];
     }
     BOOL fired = NO;
 
@@ -972,9 +890,6 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         if (gr.state == UIGestureRecognizerStateBegan &&
             [tbc respondsToSelector:canSel]) {
             canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
-        }
-        if (gr.state == UIGestureRecognizerStateBegan) {
-            gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:@" canHandle=%d", canHandle ? 1 : 0];
         }
         if (canHandle && gr.state == UIGestureRecognizerStateBegan) {
             // Popover anchors to the original button; host may skip presenting
@@ -1003,15 +918,6 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             proxy.proxyLocationInWindow = [gr locationInView:nil];
             ((void (*)(id, SEL, id, id))objc_msgSend)(tbc, handleSel, targetBtn, proxy);
             fired = YES;
-            if (gr.state == UIGestureRecognizerStateBegan ||
-                gr.state == UIGestureRecognizerStateEnded) {
-                CGPoint inBtn = [proxy locationInView:targetBtn];
-                UIViewController *pres = tbc.presentedViewController;
-                gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:
-                    @" state=%ld inBtn=(%.0f,%.0f) presented=%@",
-                    (long)gr.state, inBtn.x, inBtn.y,
-                    pres ? NSStringFromClass([pres class]) : @"nil"];
-            }
         }
     }
     if (gr.state == UIGestureRecognizerStateEnded ||

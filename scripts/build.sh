@@ -35,7 +35,6 @@ fi
 SOURCES=(
   "${ROOT_DIR}/src/SwizzleHelper.m"
   "${ROOT_DIR}/src/DouyinTabBarAdapter.m"
-  "${ROOT_DIR}/src/ScoutOverlay.m"
   "${ROOT_DIR}/src/Tweak.m"
 )
 
