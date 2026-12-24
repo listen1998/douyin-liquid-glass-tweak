@@ -267,6 +267,7 @@ static NSString *DLG_FirstLabelText(UIView *view) {
 
 // Diagnostic: last long-press dispatch, surfaced in the scout report.
 static NSString *gDLGLastLongPressLog = nil;
+static BOOL gDLGAnchorVisible = NO;
 NSString *DLG_LastLongPressLog(void) { return gDLGLastLongPressLog ?: @"(none)"; }
 
 // All labels inside a button with geometry, for the scout report.
@@ -886,6 +887,14 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
             [tbc respondsToSelector:canSel]) {
             canHandle = ((BOOL (*)(id, SEL, id))objc_msgSend)(tbc, canSel, targetBtn);
         }
+        gDLGLastLongPressLog = [gDLGLastLongPressLog stringByAppendingFormat:@" canHandle=%d", canHandle ? 1 : 0];
+        if (canHandle && gr.state == UIGestureRecognizerStateBegan) {
+            // Popover anchors to the original button; host may skip presenting
+            // when anchor chain is hidden (朋友/商城 switcher). Unhide for session.
+            gDLGAnchorVisible = YES;
+            targetBtn.hidden = NO; targetBtn.alpha = 1.0;
+            hostBar.hidden = NO; hostBar.alpha = 1.0;
+        }
         if (canHandle) {
             DLGProxyLongPressRecognizer *proxy =
                 objc_getAssociatedObject(targetBtn, kDLGProxyRecognizerKey);
@@ -912,6 +921,19 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         if (tbc && [tbc respondsToSelector:resetSel]) {
             ((void (*)(id, SEL, id))objc_msgSend)(tbc, resetSel, targetBtn);
         }
+        __weak UIView *weakBar = hostBar;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            gDLGAnchorVisible = NO;
+            UIView *b = weakBar;
+            if (b) {
+                objc_setAssociatedObject(b, kDLGHostWantsHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(b, kDLGHostWantsAlphaKey, @1.0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                DLG_ApplyAdapterToBar(b);
+            }
+        });
+        static const double postEndDelays[4] = { 0.3, 0.8, 1.5, 2.5 };
+        DLG_ScheduleSync(hostBar, postEndDelays, 4);
     }
 
     if (!fired && gr.state == UIGestureRecognizerStateBegan) {
@@ -1051,6 +1073,14 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
         DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
 
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+                                      NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+            dispatch_source_set_event_handler(timer, ^{ DLG_RefreshAllDouyinTabBars(); });
+            dispatch_resume(timer);
+        });
         if (!objc_getAssociatedObject(bar, kDLGInitSyncDoneKey)) {
             objc_setAssociatedObject(bar, kDLGInitSyncDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             static const double startupDelays[3] = { 0.40, 1.20, 2.80 };
@@ -1762,6 +1792,7 @@ static void hook_updateTabBarButtonsAnim(UIView *self, SEL _cmd, id buttons, BOO
 }
 
 static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (gDLGAnchorVisible) { if (gOrigBarSetHidden) gOrigBarSetHidden(self, _cmd, hidden); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsHiddenKey, @(hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -1775,6 +1806,7 @@ static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
 }
 
 static void hook_barSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    if (gDLGAnchorVisible) { if (gOrigBarSetAlpha) gOrigBarSetAlpha(self, _cmd, alpha); return; }
     if (!gInAdapterLayout) {
         objc_setAssociatedObject(self, kDLGHostWantsAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
