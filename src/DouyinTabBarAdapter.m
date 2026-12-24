@@ -365,7 +365,7 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
             BOOL hasRect = DLG_CollectVisualIconRect(plusBtn, plusBtn, &iconRect, 0);
             if (hasRect && iconRect.size.width >= 14.0 && iconRect.size.height >= 12.0) {
                 iconRect = CGRectIntersection(plusBtn.bounds, CGRectInset(iconRect, -1.0, -1.0));
-                CGSize maxTarget = CGSizeMake(40.0, 30.0);
+                CGSize maxTarget = CGSizeMake(64.0, 48.0);
                 CGFloat scale = MIN(1.0, MIN(maxTarget.width / iconRect.size.width, maxTarget.height / iconRect.size.height));
                 CGSize outSize = CGSizeMake(ceil(iconRect.size.width * scale), ceil(iconRect.size.height * scale));
                 if (outSize.width >= 14.0 && outSize.height >= 12.0) {
@@ -1110,7 +1110,32 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             for (NSUInteger i = 0; i < btnsNow.count; i++) {
                 if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
             }
+            static const void *kDLGPlusImageViewKey = &kDLGPlusImageViewKey;
+            UIImageView *plusImageView = objc_getAssociatedObject(bar, kDLGPlusImageViewKey);
+            if (!plusImageView) {
+                plusImageView = [[UIImageView alloc] init];
+                plusImageView.contentMode = UIViewContentModeScaleAspectFit;
+                plusImageView.userInteractionEnabled = NO;
+                objc_setAssociatedObject(bar, kDLGPlusImageViewKey, plusImageView,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
+                BOOL extracted = NO;
+                UIImage *plusImg = DLG_ExtractPlusImage(btnsNow[plusIdx], &extracted);
+                if (extracted && plusImg) plusImageView.image = plusImg;
+                CGFloat itemW0 = targetFrame.size.width / (CGFloat)btnsNow.count;
+                CGSize imgSize = plusImageView.image.size;
+                if (imgSize.width < 10) imgSize = CGSizeMake(44, 28);
+                plusImageView.frame = CGRectMake(
+                    targetFrame.origin.x + itemW0 * plusIdx + (itemW0 - imgSize.width) / 2.0,
+                    targetFrame.origin.y + (56.0 - imgSize.height) / 2.0,
+                    imgSize.width, imgSize.height);
+                plusImageView.hidden = NO;
+                if (plusImageView.superview != hostContainer) {
+                    [hostContainer addSubview:plusImageView];
+                } else {
+                    [hostContainer bringSubviewToFront:plusImageView];
+                }
                 CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
                 plusOverlay.frame = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
                                                targetFrame.origin.y, itemW, 56.0);
@@ -1122,6 +1147,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 }
             } else {
                 plusOverlay.hidden = YES;
+                plusImageView.hidden = YES;
             }
         }
 
@@ -1153,8 +1179,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 UITabBarItem *item = nil;
                 if (DLG_IsPlusButton(btn)) {
                     BOOL extracted = NO;
-                    UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
-                    item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
+                    item = [[UITabBarItem alloc] initWithTitle:nil image:[UIImage new] selectedImage:[UIImage new]];
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else {
