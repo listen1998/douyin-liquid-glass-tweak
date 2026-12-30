@@ -16,9 +16,14 @@ static const void *kDLGInitSyncDoneKey     = &kDLGInitSyncDoneKey;
 static const void *kDLGFeedExtendedDeltaKey = &kDLGFeedExtendedDeltaKey;
 static const void *kDLGHostWantsHiddenKey  = &kDLGHostWantsHiddenKey;
 static const void *kDLGHostWantsAlphaKey   = &kDLGHostWantsAlphaKey;
-static const void *kDLGPlusExtractedKey    = &kDLGPlusExtractedKey;
-static const void *kDLGPlusLightKey        = &kDLGPlusLightKey;
-static const void *kDLGLiveShiftedKey      = &kDLGLiveShiftedKey;
+static const void *kDLGPlusExtractedKey     = &kDLGPlusExtractedKey;
+static const void *kDLGPlusLightKey         = &kDLGPlusLightKey;
+static const void *kDLGPlusRetryTickKey     = &kDLGPlusRetryTickKey;
+static const void *kDLGPlusOverlayKey       = &kDLGPlusOverlayKey;
+static const void *kDLGLiveShiftedKey       = &kDLGLiveShiftedKey;
+static const void *kDLGLastAdjustTickKey    = &kDLGLastAdjustTickKey;
+static const void *kDLGAdjustBurstCountKey  = &kDLGAdjustBurstCountKey;
+static const void *kDLGProgressCleanSchedKey = &kDLGProgressCleanSchedKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigBarSetHidden)(UIView *, SEL, BOOL) = NULL;
@@ -35,15 +40,22 @@ static CGFloat (*gOrigFeedHeightForRow)(id, SEL, UITableView *, NSIndexPath *) =
 static void (*gOrigFeedWillDisplayCell)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *) = NULL;
 static void (*gOrigInteractionViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigProgressContainerLayout)(UIView *, SEL) = NULL;
+static void (*gOrigProgressContainerDidMoveToWindow)(UIView *, SEL) = NULL;
+static void (*gOrigProgressContainerSetHidden)(UIView *, SEL, BOOL) = NULL;
+static void (*gOrigProgressContainerSetAlpha)(UIView *, SEL, CGFloat) = NULL;
+static void (*gOrigSliderLayout)(UIView *, SEL) = NULL;
 static void (*gOrigDCFeedViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidLayout)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamPrepareDisplay)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamLayoutCenter)(UIViewController *, SEL) = NULL;
 static void (*gOrigLivePreStreamViewDidAppear)(UIViewController *, SEL, BOOL) = NULL;
+static void (*gOrigLiveSetHiddenGradient)(UIViewController *, SEL, BOOL) = NULL;
+static void (*gOrigLiveUpdateBottomGradient)(UIViewController *, SEL, id, id, double) = NULL;
 static void (*gOrigLiveStreamViewLayout)(UIView *, SEL) = NULL;
 static void (*gOrigMallViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
+static BOOL gInLiveShift = NO;
 
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
@@ -117,6 +129,11 @@ static void DLG_RemoveAdapterFromBar(UIView *bar) {
         objc_setAssociatedObject(bar, kDLGNativeTabBarKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(bar, kDLGNativeDelegateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+    if (plusOverlay) {
+        [plusOverlay removeFromSuperview];
+        objc_setAssociatedObject(bar, kDLGPlusOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     DLG_RestoreViewStates(bar);
 }
 
@@ -127,6 +144,111 @@ static BOOL DLG_ColorIsClear(UIColor *color) {
     if ([color getWhite:NULL alpha:&a]) return a <= 0.001;
     return [color isEqual:[UIColor clearColor]];
 }
+
+static BOOL DLG_IsDarkCGColor(CGColorRef cg) {
+    if (!cg) return NO;
+    CGFloat a = CGColorGetAlpha(cg);
+    if (a <= 0.04) return NO;
+    const CGFloat *c = CGColorGetComponents(cg);
+    size_t n = CGColorGetNumberOfComponents(cg);
+    if (!c || n == 0) return NO;
+    CGFloat luma = 1.0;
+    if (n == 2) {
+        luma = c[0];
+    } else if (n >= 3) {
+        luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    }
+    return luma < 0.35;
+}
+
+static BOOL DLG_ColorIsDark(UIColor *color) {
+    if (!color || DLG_ColorIsClear(color)) return NO;
+    CGFloat r = 0, g = 0, b = 0, w = 0, a = 0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        if (a <= 0.04) return NO;
+        return (0.299 * r + 0.587 * g + 0.114 * b) < 0.35;
+    }
+    if ([color getWhite:&w alpha:&a]) {
+        if (a <= 0.04) return NO;
+        return w < 0.35;
+    }
+    return DLG_IsDarkCGColor(color.CGColor);
+}
+
+static BOOL DLG_HasNonIdentityTransform(UIView *view) {
+    UIView *cur = view;
+    NSUInteger steps = 0;
+    while (cur && steps < 5) {
+        if (!CGAffineTransformIsIdentity(cur.transform)) return YES;
+        cur = cur.superview;
+        steps++;
+    }
+    return NO;
+}
+
+static BOOL DLG_ShouldSkipFeedOverlaySubtree(UIView *sub) {
+    if (!sub) return YES;
+    NSString *cls = NSStringFromClass([sub class]);
+    NSString *vcCls = [sub.nextResponder isKindOfClass:[UIViewController class]]
+        ? NSStringFromClass([sub.nextResponder class]) : @"";
+    NSArray<NSString *> *skipTokens = @[
+        @"Interaction", @"Sticker", @"Element", @"Gradient", @"Progress",
+        @"Comment", @"Panel", @"Input", @"Pinch", @"Pure", @"Zoom"
+    ];
+    for (NSString *tok in skipTokens) {
+        if ([cls containsString:tok] || (vcCls.length > 0 && [vcCls containsString:tok])) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+@interface DLGFloatingTabBar : UITabBar
+@end
+
+@implementation DLGFloatingTabBar
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.userInteractionEnabled || self.alpha <= 0.01) {
+        return nil;
+    }
+    CGRect btnUnion = CGRectZero;
+    BOOL hasBtns = NO;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:self];
+    NSUInteger vis = 0;
+    while (q.count > 0 && vis < 96) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        vis++;
+        if (v != self && !v.hidden && v.alpha > 0.05) {
+            NSString *cls = NSStringFromClass([v class]);
+            if ([cls containsString:@"_UITabButton"] ||
+                [cls containsString:@"_UITabBarButton"]) {
+                CGRect r = [v convertRect:v.bounds toView:self];
+                if (!CGRectIsEmpty(r) && r.size.width > 12.0 && r.size.height > 12.0) {
+                    btnUnion = hasBtns ? CGRectUnion(btnUnion, r) : r;
+                    hasBtns = YES;
+                    continue;
+                }
+            }
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+    CGRect hitZone;
+    if (hasBtns) {
+        // Keep >= 5pt clearance at top edge so bottom progress bar drags never get stolen
+        hitZone = CGRectMake(btnUnion.origin.x - 4.0,
+                             MAX(5.0, btnUnion.origin.y + 1.0),
+                             btnUnion.size.width + 8.0,
+                             btnUnion.size.height + 2.0);
+    } else {
+        hitZone = CGRectMake(16.0, 5.0, MAX(0.0, self.bounds.size.width - 32.0), 56.0);
+    }
+    if (!CGRectContainsPoint(hitZone, point)) {
+        return nil;
+    }
+    return [super hitTest:point withEvent:event];
+}
+@end
 
 static void DLG_ForceHideBackdropView(UIView *hostBar, UIView *target) {
     if (!target || target == hostBar || target.tag == DLGNativeTabBarTag) return;
@@ -349,14 +471,27 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
     if (plusBtn && plusBtn.bounds.size.width >= 20.0 && plusBtn.bounds.size.height >= 16.0) {
         BOOL wasHidden = plusBtn.hidden;
         CGFloat wasAlpha = plusBtn.alpha;
+        NSMutableArray<NSDictionary *> *savedSubs = [NSMutableArray array];
         @try {
             if (wasHidden) plusBtn.hidden = NO;
             if (wasAlpha < 0.99) plusBtn.alpha = 1.0;
             NSMutableArray<UIView *> *aq = [NSMutableArray arrayWithArray:plusBtn.subviews];
             while (aq.count > 0) {
-                UIView *av = aq.firstObject; [aq removeObjectAtIndex:0];
-                if (av.alpha < 0.99) av.alpha = 1.0;
-                if (av.hidden) av.hidden = NO;
+                UIView *av = aq.firstObject;
+                [aq removeObjectAtIndex:0];
+                NSString *acls = NSStringFromClass([av class]);
+                if ([acls containsString:@"Badge"] || [acls containsString:@"TransitionBackground"]) {
+                    continue;
+                }
+                if (av.hidden || av.alpha < 0.99) {
+                    [savedSubs addObject:@{
+                        @"v": av,
+                        @"h": @(av.hidden),
+                        @"a": @(av.alpha)
+                    }];
+                    if (av.hidden) av.hidden = NO;
+                    if (av.alpha < 0.99) av.alpha = 1.0;
+                }
                 [aq addObjectsFromArray:av.subviews];
             }
 
@@ -386,6 +521,11 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
             }
         } @catch (NSException * __unused ex) {
         } @finally {
+            for (NSDictionary *entry in savedSubs) {
+                UIView *av = entry[@"v"];
+                av.hidden = [entry[@"h"] boolValue];
+                av.alpha = [entry[@"a"] doubleValue];
+            }
             plusBtn.hidden = wasHidden;
             plusBtn.alpha = wasAlpha;
         }
@@ -741,6 +881,7 @@ static NSInteger DLG_MappedButtonIndexForTBC(UITabBarController *tbc, NSArray<UI
     return 0;
 }
 
+static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc);
 static void DLG_ApplyAdapterToBar(UIView *bar);
 
 static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
@@ -780,8 +921,22 @@ static void DLG_ScheduleSync(UIView *bar, const double *delays, size_t count) {
 
 static const void *kDLGProxyRecognizerKey = &kDLGProxyRecognizerKey;
 static const void *kDLGSuppressTapUntilKey = &kDLGSuppressTapUntilKey;
+static const void *kDLGSuppressTapIdxKey = &kDLGSuppressTapIdxKey;
 
 @implementation DLGNativeTabBarDelegate
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]]) {
+        if (gestureRecognizer.numberOfTouches != 1) {
+            return NO;
+        }
+        UIView *hostBar = self.hostBar;
+        if (!hostBar || !DLG_IsOnRootTabScreen(hostBar, DLG_FindOwningTabBarController(hostBar))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     (void)gestureRecognizer;
@@ -790,6 +945,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)handlePlusOverlayTap:(UIButton *)sender {
+    (void)sender;
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
     NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
@@ -805,7 +961,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
     NSNumber *suppressUntil = objc_getAssociatedObject(hostBar, kDLGSuppressTapUntilKey);
-    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue) {
+    NSNumber *suppressIdx = objc_getAssociatedObject(hostBar, kDLGSuppressTapIdxKey);
+    if (suppressUntil && NSDate.date.timeIntervalSince1970 < suppressUntil.doubleValue &&
+        (!suppressIdx || item.tag == suppressIdx.integerValue)) {
         NSNumber *lastIdx = objc_getAssociatedObject(hostBar, kDLGLastNormalIdxKey);
         NSInteger restore = lastIdx ? [lastIdx integerValue] : 0;
         if (restore >= 0 && restore < (NSInteger)tabBar.items.count) {
@@ -911,6 +1069,8 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
             @(NSDate.date.timeIntervalSince1970 + 2.5),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(hostBar, kDLGSuppressTapIdxKey, @(matchedIdx),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     BOOL fired = NO;
 
@@ -956,7 +1116,7 @@ static BOOL DLG_InvokeLongPressRecognizersInView(UIView *view) {
         gr.state == UIGestureRecognizerStateCancelled ||
         gr.state == UIGestureRecognizerStateFailed) {
         objc_setAssociatedObject(hostBar, kDLGSuppressTapUntilKey,
-            @(NSDate.date.timeIntervalSince1970 + 2.5),
+            @(NSDate.date.timeIntervalSince1970 + 0.35),
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         SEL resetSel = NSSelectorFromString(@"tabBarButtonLongPressSequenceDidReset:");
         if (tbc && [tbc respondsToSelector:resetSel]) {
@@ -1070,7 +1230,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
 
         if (!nativeBar) {
             createdNow = YES;
-            nativeBar = [[UITabBar alloc] initWithFrame:targetFrame];
+            nativeBar = [[DLGFloatingTabBar alloc] initWithFrame:targetFrame];
             nativeBar.tag = DLGNativeTabBarTag;
             nativeBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
             nativeBar.opaque = NO;
@@ -1089,6 +1249,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 initWithTarget:delegate
                         action:@selector(handleNativeTabLongPress:)];
             lp.minimumPressDuration = 0.45;
+            lp.numberOfTouchesRequired = 1;
             lp.cancelsTouchesInView = NO;
             lp.delegate = delegate;
             [nativeBar addGestureRecognizer:lp];
@@ -1101,58 +1262,16 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             if (nativeBar.superview != hostContainer) {
                 [nativeBar removeFromSuperview];
                 [hostContainer insertSubview:nativeBar aboveSubview:bar];
-            } else {
+            } else if (isOnRoot) {
                 NSUInteger barIdx = [hostContainer.subviews indexOfObjectIdenticalTo:bar];
                 NSUInteger nativeIdx = [hostContainer.subviews indexOfObjectIdenticalTo:nativeBar];
-                if (barIdx != NSNotFound && nativeIdx != barIdx + 1) {
+                if (barIdx != NSNotFound && (nativeIdx == NSNotFound || nativeIdx < barIdx)) {
                     [hostContainer insertSubview:nativeBar aboveSubview:bar];
                 }
             }
             if (nativeBar.opaque) nativeBar.opaque = NO;
             if (!DLG_ColorIsClear(nativeBar.backgroundColor)) nativeBar.backgroundColor = nil;
             if (nativeBar.layer.backgroundColor != NULL) nativeBar.layer.backgroundColor = NULL;
-        }
-
-        if (nativeBar.hidden != !isOnRoot) nativeBar.hidden = !isOnRoot;
-        if (nativeBar.alpha < 0.99 && isOnRoot) nativeBar.alpha = 1.0;
-        if (nativeBar.userInteractionEnabled != isOnRoot) nativeBar.userInteractionEnabled = isOnRoot;
-
-        if (!CGRectEqualToRect(nativeBar.frame, targetFrame)) {
-            nativeBar.frame = targetFrame;
-        }
-        DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
-
-        // Transparent overlay over plus item: tap triggers host plus without
-        // native selection, so the glass slider never slides onto it.
-        static const void *kDLGPlusOverlayKey = &kDLGPlusOverlayKey;
-        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
-        if (!plusOverlay) {
-            plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
-            plusOverlay.backgroundColor = [UIColor clearColor];
-            [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
-                  forControlEvents:UIControlEventTouchUpInside];
-            objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        {
-            NSArray<UIView *> *btnsNow = DLG_OrderedTabButtons(bar);
-            NSInteger plusIdx = -1;
-            for (NSUInteger i = 0; i < btnsNow.count; i++) {
-                if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
-            }
-            if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
-                CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
-                plusOverlay.frame = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
-                                               targetFrame.origin.y, itemW, 56.0);
-                plusOverlay.hidden = NO;
-                if (plusOverlay.superview != hostContainer) {
-                    [hostContainer addSubview:plusOverlay];
-                } else {
-                    [hostContainer bringSubviewToFront:plusOverlay];
-                }
-            } else {
-                plusOverlay.hidden = YES;
-            }
         }
 
         static dispatch_once_t onceToken;
@@ -1169,6 +1288,62 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             DLG_ScheduleSync(bar, startupDelays, 3);
         }
 
+        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+        if (!isOnRoot && !createdNow && nativeBar.items.count > 0) {
+            if (!nativeBar.hidden) nativeBar.hidden = YES;
+            if (nativeBar.userInteractionEnabled) nativeBar.userInteractionEnabled = NO;
+            if (plusOverlay && !plusOverlay.hidden) plusOverlay.hidden = YES;
+            return;
+        }
+
+        if (nativeBar.hidden != !isOnRoot) nativeBar.hidden = !isOnRoot;
+        if (nativeBar.alpha < 0.99 && isOnRoot) nativeBar.alpha = 1.0;
+        if (nativeBar.userInteractionEnabled != isOnRoot) nativeBar.userInteractionEnabled = isOnRoot;
+
+        if (!CGRectEqualToRect(nativeBar.frame, targetFrame)) {
+            nativeBar.frame = targetFrame;
+        }
+        DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
+
+        // Transparent overlay over plus item: tap triggers host plus without
+        // native selection, so the glass slider never slides onto it.
+        if (!plusOverlay) {
+            plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
+            plusOverlay.backgroundColor = [UIColor clearColor];
+            [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
+                  forControlEvents:UIControlEventTouchUpInside];
+            objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        {
+            NSArray<UIView *> *btnsNow = DLG_OrderedTabButtons(bar);
+            NSInteger plusIdx = -1;
+            for (NSUInteger i = 0; i < btnsNow.count; i++) {
+                if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
+            }
+            if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
+                CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
+                // Keep top edge at +5pt so progress slider drags right above pill never get intercepted.
+                CGRect desiredOverlay = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
+                                                   targetFrame.origin.y + 5.0, itemW, 52.0);
+                if (!CGRectEqualToRect(plusOverlay.frame, desiredOverlay)) {
+                    plusOverlay.frame = desiredOverlay;
+                }
+                if (plusOverlay.hidden) plusOverlay.hidden = NO;
+                if (plusOverlay.superview != hostContainer) {
+                    [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
+                } else {
+                    NSUInteger nativeIdx = [hostContainer.subviews indexOfObjectIdenticalTo:nativeBar];
+                    NSUInteger plusZ = [hostContainer.subviews indexOfObjectIdenticalTo:plusOverlay];
+                    if (nativeIdx != NSNotFound && (plusZ == NSNotFound || plusZ < nativeIdx)) {
+                        [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
+                    }
+                }
+            } else {
+                if (!plusOverlay.hidden) plusOverlay.hidden = YES;
+            }
+        }
+
         NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
         if (buttons.count == 0) return;
 
@@ -1183,12 +1358,11 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 UITabBarItem *item = nil;
                 if (DLG_IsPlusButton(btn)) {
                     BOOL extracted = NO;
-                    extracted = NO;
                     UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
                     item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(item, kDLGPlusRetryTickKey, @(NSDate.date.timeIntervalSince1970), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else {
                     NSString *title = DLG_BestLabelText(btn) ?: @"";
                     item = [[UITabBarItem alloc] initWithTitle:DLG_LocalizedTitle(title)
@@ -1222,9 +1396,14 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 if (item.title.length > 0) item.title = nil;
                 NSNumber *wasExtracted = objc_getAssociatedObject(item, kDLGPlusExtractedKey);
                 NSNumber *wasLight = objc_getAssociatedObject(item, kDLGPlusLightKey);
-                if (!wasExtracted || !wasExtracted.boolValue || !wasLight || wasLight.boolValue != isLightNow) {
+                NSNumber *lastRetry = objc_getAssociatedObject(item, kDLGPlusRetryTickKey);
+                NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                BOOL needExtract = (!wasExtracted || !wasLight || wasLight.boolValue != isLightNow) ||
+                                   (!wasExtracted.boolValue && (!lastRetry || now - lastRetry.doubleValue >= 0.5));
+                if (needExtract) {
                     BOOL extracted = NO;
                     UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
+                    objc_setAssociatedObject(item, kDLGPlusRetryTickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     if (extracted || !wasExtracted) {
                         item.image = plusImg;
                         item.selectedImage = plusImg;
@@ -1265,6 +1444,34 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                     }
                 }
             }
+        }
+    } @finally {
+        gInAdapterLayout = NO;
+    }
+}
+
+static void DLG_SyncNativeBarVisibilityOnly(UIView *bar) {
+    if (gInAdapterLayout || !bar || !DLG_IsEnabled()) return;
+    UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
+    if (!nativeBar) {
+        DLG_ApplyAdapterToBar(bar);
+        return;
+    }
+    gInAdapterLayout = YES;
+    @try {
+        UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
+        BOOL isOnRoot = DLG_IsOnRootTabScreen(bar, tbc);
+        if (!gDLGAnchorVisible) {
+            if (!bar.hidden) bar.hidden = YES;
+            if (bar.alpha > 0.001) bar.alpha = 0.0;
+            if (bar.userInteractionEnabled) bar.userInteractionEnabled = NO;
+        }
+        if (nativeBar.hidden != !isOnRoot) nativeBar.hidden = !isOnRoot;
+        if (isOnRoot && nativeBar.alpha < 0.99) nativeBar.alpha = 1.0;
+        if (nativeBar.userInteractionEnabled != isOnRoot) nativeBar.userInteractionEnabled = isOnRoot;
+        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+        if (plusOverlay && plusOverlay.hidden != !isOnRoot) {
+            plusOverlay.hidden = !isOnRoot;
         }
     } @finally {
         gInAdapterLayout = NO;
@@ -1316,6 +1523,7 @@ static void DLG_HandleLightModeTransition(UIView *bar, double progress) {
                         item.selectedImage = plusImg;
                         objc_setAssociatedObject(item, kDLGPlusExtractedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                         objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        [nativeBar setNeedsLayout];
                     }
                 }
                 break;
@@ -1341,7 +1549,7 @@ static void hook_switchToLightModeFloat(UIView *self, SEL _cmd, float progress, 
 }
 
 static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
-    if (!DLG_IsEnabled() || !superview) return NO;
+    if (!DLG_IsEnabled() || !superview || DLG_HasNonIdentityTransform(superview)) return NO;
     CGFloat sh = superview.bounds.size.height;
     CGFloat sw = superview.bounds.size.width;
     if (sh < 700.0 || sw < 300.0) return NO;
@@ -1353,7 +1561,7 @@ static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
 
 static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
     CGRect target = frame;
-    if (DLG_ShouldExtendFeedFrame(target, self.superview)) {
+    if (!DLG_HasNonIdentityTransform(self) && DLG_ShouldExtendFeedFrame(target, self.superview)) {
         CGFloat diff = self.superview.bounds.size.height - target.size.height;
         objc_setAssociatedObject(self, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         target.size.height = self.superview.bounds.size.height;
@@ -1366,12 +1574,10 @@ static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
 static void DLG_ExtendFeedCellSubtree(UIView *view, CGFloat sw, CGFloat targetH, NSUInteger depth) {
     if (!view || depth > 5) return;
     for (UIView *sub in view.subviews) {
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([cls containsString:@"Interaction"] ||
-            [cls containsString:@"Sticker"] ||
-            [cls containsString:@"Element"] ||
-            [cls containsString:@"Gradient"] ||
-            [cls containsString:@"Progress"]) {
+        if (!CGAffineTransformIsIdentity(sub.transform)) {
+            continue;
+        }
+        if (DLG_ShouldSkipFeedOverlaySubtree(sub)) {
             continue;
         }
         CGRect f = sub.frame;
@@ -1380,8 +1586,6 @@ static void DLG_ExtendFeedCellSubtree(UIView *view, CGFloat sw, CGFloat targetH,
             if (diff >= 45.0 && diff <= 105.0) {
                 f.size.height = targetH;
                 sub.frame = f;
-                [sub setNeedsLayout];
-                [sub layoutIfNeeded];
             }
         }
         DLG_ExtendFeedCellSubtree(sub, sw, targetH, depth + 1);
@@ -1389,25 +1593,25 @@ static void DLG_ExtendFeedCellSubtree(UIView *view, CGFloat sw, CGFloat targetH,
 }
 
 static void DLG_ExtendFeedCellIfNeeded(UITableViewCell *cell, CGFloat targetH) {
-    if (!cell || targetH < 700.0) return;
+    if (!cell || targetH < 700.0 || DLG_HasNonIdentityTransform(cell)) return;
+    CGFloat sw = cell.bounds.size.width;
+    if (sw < 300.0) return;
+
     CGRect cf = cell.frame;
+    if (fabs(cf.size.width - sw) > 2.0) return;
     CGFloat diff = targetH - cf.size.height;
     if (diff >= 45.0 && diff <= 105.0) {
         cf.size.height = targetH;
         cell.frame = cf;
     }
-    CGRect cbf = cell.contentView.frame;
-    if (targetH - cbf.size.height >= 45.0 && targetH - cbf.size.height <= 105.0) {
-        cbf.size.height = targetH;
-        cell.contentView.frame = cbf;
-    }
-    CGFloat sw = cell.bounds.size.width;
-    if (sw >= 300.0) {
+    if (CGAffineTransformIsIdentity(cell.contentView.transform)) {
+        CGRect cbf = cell.contentView.frame;
+        if (fabs(cbf.origin.y) <= 1.0 && fabs(cbf.size.width - sw) <= 2.0 &&
+            (targetH - cbf.size.height) >= 45.0 && (targetH - cbf.size.height) <= 105.0) {
+            cbf.size.height = targetH;
+            cell.contentView.frame = cbf;
+        }
         DLG_ExtendFeedCellSubtree(cell.contentView, sw, targetH, 0);
-    }
-    if (diff >= 45.0 && diff <= 105.0) {
-        [cell setNeedsLayout];
-        [cell layoutIfNeeded];
     }
 }
 
@@ -1415,11 +1619,11 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigFeedTVCViewDidLayout) {
         gOrigFeedTVCViewDidLayout(self, _cmd);
     }
-    if (!DLG_IsEnabled() || !self.view) return;
+    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
     if (!feedCls) return;
     for (UIView *sub in self.view.subviews) {
-        if (![sub isKindOfClass:feedCls]) continue;
+        if (![sub isKindOfClass:feedCls] || DLG_HasNonIdentityTransform(sub)) continue;
         if (DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
             CGRect f = sub.frame;
             CGFloat diff = self.view.bounds.size.height - f.size.height;
@@ -1443,32 +1647,34 @@ static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
 }
 
 static void hook_feedWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell, NSIndexPath *indexPath) {
-    if (DLG_IsEnabled() && tableView && cell) {
-        Class feedCls = NSClassFromString(@"AWEFeedTableView");
-        if (feedCls && [tableView isKindOfClass:feedCls]) {
-            if (tableView.separatorStyle != UITableViewCellSeparatorStyleNone) {
-                tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
-            }
-            CGFloat th = tableView.bounds.size.height;
-            if (th >= 700.0) {
-                DLG_ExtendFeedCellIfNeeded(cell, th);
-            }
+    Class feedCls = NSClassFromString(@"AWEFeedTableView");
+    if (DLG_IsEnabled() && feedCls && tableView && cell &&
+        [tableView isKindOfClass:feedCls] &&
+        !DLG_HasNonIdentityTransform(tableView) &&
+        !DLG_HasNonIdentityTransform(cell)) {
+        if (tableView.separatorStyle != UITableViewCellSeparatorStyleNone) {
+            tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        }
+        CGFloat th = tableView.bounds.size.height;
+        if (th >= 700.0) {
+            DLG_ExtendFeedCellIfNeeded(cell, th);
         }
     }
     if (gOrigFeedWillDisplayCell) {
         gOrigFeedWillDisplayCell(self, _cmd, tableView, cell, indexPath);
     }
-    if (DLG_IsEnabled() && tableView && cell) {
-        Class feedCls = NSClassFromString(@"AWEFeedTableView");
-        if (feedCls && [tableView isKindOfClass:feedCls] && tableView.bounds.size.height >= 700.0) {
-            DLG_ExtendFeedCellIfNeeded(cell, tableView.bounds.size.height);
-        }
+    if (DLG_IsEnabled() && feedCls && tableView && cell &&
+        [tableView isKindOfClass:feedCls] &&
+        !DLG_HasNonIdentityTransform(tableView) &&
+        !DLG_HasNonIdentityTransform(cell) &&
+        tableView.bounds.size.height >= 700.0) {
+        DLG_ExtendFeedCellIfNeeded(cell, tableView.bounds.size.height);
     }
 }
 
 static CGFloat hook_feedHeightForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
     CGFloat h = gOrigFeedHeightForRow ? gOrigFeedHeightForRow(self, _cmd, tableView, indexPath) : 0.0;
-    if (!DLG_IsEnabled() || !tableView) return h;
+    if (!DLG_IsEnabled() || !tableView || DLG_HasNonIdentityTransform(tableView)) return h;
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
     if (feedCls && [tableView isKindOfClass:feedCls]) {
         CGFloat th = tableView.bounds.size.height;
@@ -1501,24 +1707,92 @@ static void DLG_CleanProgressContainerView(UIView *v) {
     if (!v) return;
     v.layer.shadowOpacity = 0.0f;
     v.layer.borderWidth = 0.0f;
-    NSMutableArray<UIView *> *pq = [NSMutableArray arrayWithArray:v.subviews];
+    Class sliderCls = NSClassFromString(@"AWEFeedProgressSlider");
+    NSMutableArray<NSArray *> *pq = [NSMutableArray array];
+    for (UIView *sub in v.subviews) {
+        [pq addObject:@[sub, @NO]];
+    }
     NSUInteger pVisited = 0;
     while (pq.count > 0 && pVisited < 60) {
-        UIView *sub = pq.firstObject;
+        NSArray *pair = pq.firstObject;
         [pq removeObjectAtIndex:0];
+        UIView *sub = pair[0];
+        BOOL parentInSlider = [pair[1] boolValue];
         pVisited++;
-        if (sub.bounds.size.height <= 6.0 && sub.bounds.size.width > 100.0) {
-            sub.hidden = YES;
-            sub.alpha = 0.0;
-            if (!DLG_ColorIsClear(sub.backgroundColor)) sub.backgroundColor = [UIColor clearColor];
-            if (sub.layer.backgroundColor != NULL) sub.layer.backgroundColor = NULL;
-            sub.layer.shadowOpacity = 0.0f;
-            sub.layer.borderWidth = 0.0f;
+
+        NSString *cls = NSStringFromClass([sub class]);
+        BOOL isSlider = (sliderCls && [sub isKindOfClass:sliderCls]) || [cls containsString:@"Slider"];
+        BOOL insideSlider = parentInSlider || isSlider;
+
+        if (insideSlider) {
+            // Keep AWEFeedProgressSlider visible and draggable (never hide or set alpha 0.0),
+            // and preserve bright/white progress fill while clearing only dark track backgrounds.
+            if (sub.bounds.size.height <= 8.0 && sub.bounds.size.width > 100.0) {
+                if (DLG_ColorIsDark(sub.backgroundColor)) {
+                    sub.backgroundColor = [UIColor clearColor];
+                }
+                if (DLG_IsDarkCGColor(sub.layer.backgroundColor)) {
+                    sub.layer.backgroundColor = NULL;
+                }
+                sub.layer.shadowOpacity = 0.0f;
+                sub.layer.borderWidth = 0.0f;
+            }
+        } else {
+            if (sub.bounds.size.height <= 8.0 && sub.bounds.size.width > 100.0) {
+                BOOL hadDark = DLG_ColorIsDark(sub.backgroundColor) || DLG_IsDarkCGColor(sub.layer.backgroundColor);
+                if (!DLG_ColorIsClear(sub.backgroundColor)) {
+                    sub.backgroundColor = [UIColor clearColor];
+                }
+                if (sub.layer.backgroundColor != NULL) {
+                    sub.layer.backgroundColor = NULL;
+                }
+                sub.layer.shadowOpacity = 0.0f;
+                sub.layer.borderWidth = 0.0f;
+                for (CALayer *sl in sub.layer.sublayers) {
+                    if ([sl isKindOfClass:[CAGradientLayer class]]) {
+                        ((CAGradientLayer *)sl).colors = @[];
+                    } else if (sl.bounds.size.width > 100.0 && sl.bounds.size.height <= 8.0 &&
+                               DLG_IsDarkCGColor(sl.backgroundColor)) {
+                        sl.backgroundColor = NULL;
+                        sl.shadowOpacity = 0.0f;
+                        sl.borderWidth = 0.0f;
+                    }
+                }
+                BOOL isStaticLeafTrack = (sub.subviews.count == 0 &&
+                                          ![sub isKindOfClass:[UIControl class]] &&
+                                          sub.gestureRecognizers.count == 0 &&
+                                          ![cls containsString:@"Thumb"] &&
+                                          ![cls containsString:@"Fill"]);
+                if (isStaticLeafTrack && (hadDark || sub.layer.opacity > 0.02f)) {
+                    // Render static bottom hairline invisible even if host re-assigns #1A1B20 after layout,
+                    // without breaking hitTest on sibling AWEFeedProgressSlider.
+                    sub.layer.opacity = 0.015f;
+                }
+            }
         }
-        for (CALayer *sl in sub.layer.sublayers) {
-            if ([sl isKindOfClass:[CAGradientLayer class]]) sl.hidden = YES;
+        for (UIView *child in sub.subviews) {
+            [pq addObject:@[child, @(insideSlider)]];
         }
-        [pq addObjectsFromArray:sub.subviews];
+    }
+}
+
+static void DLG_ScheduleProgressContainerClean(UIView *v) {
+    if (!v || !DLG_IsEnabled()) return;
+    DLG_CleanProgressContainerView(v);
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSNumber *last = objc_getAssociatedObject(v, kDLGProgressCleanSchedKey);
+    if (last && now - last.doubleValue < 0.25) return;
+    objc_setAssociatedObject(v, kDLGProgressCleanSchedKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakV = v;
+    static const double delays[2] = { 0.06, 0.25 };
+    for (int i = 0; i < 2; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *target = weakV;
+            if (target && DLG_IsEnabled()) {
+                DLG_CleanProgressContainerView(target);
+            }
+        });
     }
 }
 
@@ -1527,7 +1801,52 @@ static void hook_progressContainerLayoutSubviews(UIView *self, SEL _cmd) {
         gOrigProgressContainerLayout(self, _cmd);
     }
     if (DLG_IsEnabled()) {
-        DLG_CleanProgressContainerView(self);
+        DLG_ScheduleProgressContainerClean(self);
+    }
+}
+
+static void hook_progressContainerDidMoveToWindow(UIView *self, SEL _cmd) {
+    if (gOrigProgressContainerDidMoveToWindow) {
+        gOrigProgressContainerDidMoveToWindow(self, _cmd);
+    }
+    if (DLG_IsEnabled() && self.window) {
+        DLG_ScheduleProgressContainerClean(self);
+    }
+}
+
+static void hook_progressContainerSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (gOrigProgressContainerSetHidden) {
+        gOrigProgressContainerSetHidden(self, _cmd, hidden);
+    }
+    if (!hidden && DLG_IsEnabled()) {
+        DLG_ScheduleProgressContainerClean(self);
+    }
+}
+
+static void hook_progressContainerSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
+    if (gOrigProgressContainerSetAlpha) {
+        gOrigProgressContainerSetAlpha(self, _cmd, alpha);
+    }
+    if (alpha > 0.05 && DLG_IsEnabled()) {
+        DLG_ScheduleProgressContainerClean(self);
+    }
+}
+
+static void hook_sliderLayoutSubviews(UIView *self, SEL _cmd) {
+    if (gOrigSliderLayout) {
+        gOrigSliderLayout(self, _cmd);
+    }
+    if (!DLG_IsEnabled()) return;
+    Class progCls = NSClassFromString(@"AWEDPlayerProgressContainerView");
+    UIView *cur = self.superview;
+    NSUInteger steps = 0;
+    while (cur && steps < 4) {
+        if (progCls && [cur isKindOfClass:progCls]) {
+            DLG_CleanProgressContainerView(cur);
+            return;
+        }
+        cur = cur.superview;
+        steps++;
     }
 }
 
@@ -1535,6 +1854,11 @@ static void DLG_SoftenProgressTrackInView(UIView *root) {
     if (!root) return;
     Class progCls = NSClassFromString(@"AWEDPlayerProgressContainerView");
     if (!progCls) return;
+
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSNumber *last = objc_getAssociatedObject(root, kDLGProgressCleanSchedKey);
+    if (last && now - last.doubleValue < 0.2) return;
+    objc_setAssociatedObject(root, kDLGProgressCleanSchedKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
     NSUInteger visited = 0;
@@ -1557,27 +1881,50 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
         vc.additionalSafeAreaInsets = cur;
     }
 
-    BOOL adjusted = NO;
-    if (DLG_IsEnabled() && !gInInteractionLayout && vc.view && vc.view.superview) {
+    BOOL shouldManage = (DLG_IsEnabled() && !gInInteractionLayout && vc.view && vc.view.superview &&
+                         !DLG_HasNonIdentityTransform(vc.view));
+    CGFloat targetH = 0.0;
+    if (shouldManage) {
         CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
         CGFloat sh = vc.view.superview.bounds.size.height;
-        if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0) {
-            CGFloat targetH = sh - delta;
+        CGFloat sw = vc.view.superview.bounds.size.width;
+        if (delta >= 45.0 && delta <= 105.0 && sh >= 700.0 && sw >= 300.0) {
+            targetH = sh - delta;
             CGRect f = vc.view.frame;
-            if (fabs(f.origin.y) <= 1.0 && f.size.height > targetH + 1.0) {
-                f.size.height = targetH;
-                vc.view.frame = f;
-                adjusted = YES;
+            if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0 && f.size.height > targetH + 1.0) {
+                NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                NSNumber *lastTick = objc_getAssociatedObject(vc.view, kDLGLastAdjustTickKey);
+                NSNumber *burst = objc_getAssociatedObject(vc.view, kDLGAdjustBurstCountKey);
+                NSInteger cnt = (lastTick && now - lastTick.doubleValue < 0.25) ? ([burst integerValue] + 1) : 1;
+                objc_setAssociatedObject(vc.view, kDLGLastAdjustTickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(vc.view, kDLGAdjustBurstCountKey, @(cnt), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (cnt <= 8) {
+                    f.size.height = targetH;
+                    vc.view.frame = f;
+                }
             }
         }
     }
 
     if (orig) {
-        orig(vc, _cmd);
+        gInInteractionLayout = YES;
+        @try {
+            orig(vc, _cmd);
+        } @finally {
+            gInInteractionLayout = NO;
+        }
     }
 
-    if (adjusted) {
-        [vc.view setNeedsLayout];
+    if (shouldManage && targetH > 0.0 && !DLG_HasNonIdentityTransform(vc.view) && vc.view.superview) {
+        CGFloat sw = vc.view.superview.bounds.size.width;
+        CGRect f = vc.view.frame;
+        if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0 && f.size.height > targetH + 1.0) {
+            NSNumber *burst = objc_getAssociatedObject(vc.view, kDLGAdjustBurstCountKey);
+            if (!burst || [burst integerValue] <= 8) {
+                f.size.height = targetH;
+                vc.view.frame = f;
+            }
+        }
     }
 
     if (softenProgress && DLG_IsEnabled() && vc.view.superview) {
@@ -1593,13 +1940,13 @@ static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigDCFeedViewDidLayout) {
         gOrigDCFeedViewDidLayout(self, _cmd);
     }
-    if (!DLG_IsEnabled() || !self.view) return;
+    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
     CGFloat sh = self.view.bounds.size.height;
     CGFloat sw = self.view.bounds.size.width;
     if (sh < 700.0 || sw < 300.0) return;
 
     for (UIView *sub in self.view.subviews) {
-        if (![sub isKindOfClass:[UICollectionView class]]) continue;
+        if (![sub isKindOfClass:[UICollectionView class]] || !CGAffineTransformIsIdentity(sub.transform)) continue;
         UICollectionView *cv = (UICollectionView *)sub;
         CGRect f = cv.frame;
         if (fabs(f.size.width - sw) > 2.0) continue;
@@ -1691,7 +2038,7 @@ static BOOL DLG_HasShiftedDescendant(UIView *view, NSUInteger depth) {
 }
 
 static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFloat sw, CGFloat delta, NSUInteger depth, BOOL *foundFullBottomGradient) {
-    if (!view || depth > 16 || view.hidden || view.alpha <= 0.01) return;
+    if (!view || depth > 20 || view.hidden || view.alpha <= 0.01) return;
     if (view.tag == DLGLiveBottomGradientTag) return;
 
     if (view != root) {
@@ -1709,7 +2056,11 @@ static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFlo
                 CGRect vf = view.frame;
                 vf.size.height += (sh - endY);
                 view.frame = vf;
-                [view setNeedsLayout];
+                for (CALayer *sl in view.layer.sublayers) {
+                    if ([sl isKindOfClass:[CAGradientLayer class]]) {
+                        sl.frame = view.bounds;
+                    }
+                }
                 endY = sh;
             }
             if (endY >= sh - 4.0 && foundFullBottomGradient) {
@@ -1744,7 +2095,7 @@ static void DLG_ShiftBottomSubtree(UIView *view, UIView *root, CGFloat sh, CGFlo
 }
 
 static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
-    if (!view || depth > 16) return;
+    if (!view || depth > 20) return;
     if (view.tag == DLGLiveBottomGradientTag) {
         view.hidden = YES;
         return;
@@ -1761,19 +2112,27 @@ static void DLG_ResetTransformSubtree(UIView *view, NSUInteger depth) {
 }
 
 static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
-    if (!vc || !vc.view) return;
-    if (!DLG_IsEnabled()) {
-        DLG_ResetTransformSubtree(vc.view, 0);
-        return;
-    }
-    CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
-    if (delta < 45.0 || delta > 105.0) delta = 83.0;
-    CGFloat sh = vc.view.bounds.size.height;
-    CGFloat sw = vc.view.bounds.size.width;
-    if (sh >= 700.0 && sw >= 300.0) {
-        BOOL foundGrad = NO;
-        DLG_ShiftBottomSubtree(vc.view, vc.view, sh, sw, delta, 0, &foundGrad);
-        DLG_EnsureLiveBottomGradientOverlay(vc.view, sh, sw, !foundGrad);
+    if (gInLiveShift || !vc || !vc.view) return;
+    gInLiveShift = YES;
+    @try {
+        if (!DLG_IsEnabled()) {
+            DLG_ResetTransformSubtree(vc.view, 0);
+            return;
+        }
+        if (DLG_HasNonIdentityTransform(vc.view)) {
+            return;
+        }
+        CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
+        if (delta < 45.0 || delta > 105.0) delta = 83.0;
+        CGFloat sh = vc.view.bounds.size.height;
+        CGFloat sw = vc.view.bounds.size.width;
+        if (sh >= 700.0 && sw >= 300.0) {
+            BOOL foundGrad = NO;
+            DLG_ShiftBottomSubtree(vc.view, vc.view, sh, sw, delta, 0, &foundGrad);
+            DLG_EnsureLiveBottomGradientOverlay(vc.view, sh, sw, !foundGrad);
+        }
+    } @finally {
+        gInLiveShift = NO;
     }
 }
 
@@ -1817,11 +2176,33 @@ static void hook_livePreStreamViewDidAppear(UIViewController *self, SEL _cmd, BO
     DLG_ScheduleLivePreStreamShift(self);
 }
 
+static void hook_liveSetHiddenGradient(UIViewController *self, SEL _cmd, BOOL hidden) {
+    if (gOrigLiveSetHiddenGradient) {
+        gOrigLiveSetHiddenGradient(self, _cmd, hidden);
+    }
+    if (!DLG_IsEnabled() || !self.view) return;
+    if (hidden) {
+        UIView *grad = [self.view viewWithTag:DLGLiveBottomGradientTag];
+        if (grad && !grad.hidden) grad.hidden = YES;
+    } else {
+        DLG_ApplyLivePreStreamShift(self);
+    }
+}
+
+static void hook_liveUpdateBottomGradient(UIViewController *self, SEL _cmd, id fromColor, id toColor, double height) {
+    if (gOrigLiveUpdateBottomGradient) {
+        gOrigLiveUpdateBottomGradient(self, _cmd, fromColor, toColor, height);
+    }
+    if (DLG_IsEnabled()) {
+        DLG_ApplyLivePreStreamShift(self);
+    }
+}
+
 static void hook_liveStreamViewLayout(UIView *self, SEL _cmd) {
     if (gOrigLiveStreamViewLayout) {
         gOrigLiveStreamViewLayout(self, _cmd);
     }
-    if (!DLG_IsEnabled()) return;
+    if (!DLG_IsEnabled() || gInLiveShift || DLG_HasNonIdentityTransform(self)) return;
     Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
     if (!livePreCls) return;
     UIResponder *r = self.nextResponder;
@@ -1838,7 +2219,7 @@ static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
     if (gOrigMallViewDidLayout) {
         gOrigMallViewDidLayout(self, _cmd);
     }
-    if (!DLG_IsEnabled() || !self.view) return;
+    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
     if (self.additionalSafeAreaInsets.bottom > 0.5) {
         UIEdgeInsets cur = self.additionalSafeAreaInsets;
         cur.bottom = 0.0;
@@ -1854,13 +2235,13 @@ static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
     CGFloat sw = self.view.bounds.size.width;
     if (sh >= 700.0 && sw >= 300.0) {
         for (UIView *sub in self.view.subviews) {
+            if (!CGAffineTransformIsIdentity(sub.transform)) continue;
             CGRect f = sub.frame;
             if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0) {
                 CGFloat diff = sh - f.size.height;
                 if (diff >= 45.0 && diff <= 105.0) {
                     f.size.height = sh;
                     sub.frame = f;
-                    [sub setNeedsLayout];
                 }
             }
         }
@@ -1891,7 +2272,7 @@ static void hook_barSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
         gOrigBarSetHidden(self, _cmd, target);
     }
     if (!gInAdapterLayout && DLG_IsEnabled()) {
-        DLG_ApplyAdapterToBar(self);
+        DLG_SyncNativeBarVisibilityOnly(self);
     }
 }
 
@@ -1905,7 +2286,7 @@ static void hook_barSetAlpha(UIView *self, SEL _cmd, CGFloat alpha) {
         gOrigBarSetAlpha(self, _cmd, target);
     }
     if (!gInAdapterLayout && DLG_IsEnabled()) {
-        DLG_ApplyAdapterToBar(self);
+        DLG_SyncNativeBarVisibilityOnly(self);
     }
 }
 
@@ -1920,71 +2301,87 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     Class barCls = NSClassFromString(@"AWENormalModeTabBar");
     if (!barCls) return;
 
-    IMP origLayout = NULL;
-    if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
-        gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
-    }
-
-    IMP origSetHidden = NULL;
-    if (DLG_SwizzleInstanceMethod(barCls, @selector(setHidden:), (IMP)hook_barSetHidden, &origSetHidden)) {
-        gOrigBarSetHidden = (void (*)(UIView *, SEL, BOOL))origSetHidden;
-    }
-
-    IMP origSetAlpha = NULL;
-    if (DLG_SwizzleInstanceMethod(barCls, @selector(setAlpha:), (IMP)hook_barSetAlpha, &origSetAlpha)) {
-        gOrigBarSetAlpha = (void (*)(UIView *, SEL, CGFloat))origSetAlpha;
-    }
-
-    SEL updSel = NSSelectorFromString(@"updateTabBarButtons:");
-    if (class_getInstanceMethod(barCls, updSel)) {
-        IMP origUpd = NULL;
-        if (DLG_SwizzleInstanceMethod(barCls, updSel, (IMP)hook_updateTabBarButtons, &origUpd)) {
-            gOrigUpdateTabBarButtons = (void (*)(UIView *, SEL, id))origUpd;
+    if (!gOrigLayoutSubviews) {
+        IMP origLayout = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, @selector(layoutSubviews), (IMP)hook_layoutSubviews, &origLayout)) {
+            gOrigLayoutSubviews = (void (*)(UIView *, SEL))origLayout;
         }
     }
-    SEL updAnimSel = NSSelectorFromString(@"updateTabBarButtons:animated:");
-    if (class_getInstanceMethod(barCls, updAnimSel)) {
-        IMP origUpdAnim = NULL;
-        if (DLG_SwizzleInstanceMethod(barCls, updAnimSel, (IMP)hook_updateTabBarButtonsAnim, &origUpdAnim)) {
-            gOrigUpdateTabBarButtonsAnim = (void (*)(UIView *, SEL, id, BOOL))origUpdAnim;
+
+    if (!gOrigBarSetHidden) {
+        IMP origSetHidden = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, @selector(setHidden:), (IMP)hook_barSetHidden, &origSetHidden)) {
+            gOrigBarSetHidden = (void (*)(UIView *, SEL, BOOL))origSetHidden;
+        }
+    }
+
+    if (!gOrigBarSetAlpha) {
+        IMP origSetAlpha = NULL;
+        if (DLG_SwizzleInstanceMethod(barCls, @selector(setAlpha:), (IMP)hook_barSetAlpha, &origSetAlpha)) {
+            gOrigBarSetAlpha = (void (*)(UIView *, SEL, CGFloat))origSetAlpha;
+        }
+    }
+
+    if (!gOrigUpdateTabBarButtons) {
+        SEL updSel = NSSelectorFromString(@"updateTabBarButtons:");
+        if (class_getInstanceMethod(barCls, updSel)) {
+            IMP origUpd = NULL;
+            if (DLG_SwizzleInstanceMethod(barCls, updSel, (IMP)hook_updateTabBarButtons, &origUpd)) {
+                gOrigUpdateTabBarButtons = (void (*)(UIView *, SEL, id))origUpd;
+            }
+        }
+    }
+    if (!gOrigUpdateTabBarButtonsAnim) {
+        SEL updAnimSel = NSSelectorFromString(@"updateTabBarButtons:animated:");
+        if (class_getInstanceMethod(barCls, updAnimSel)) {
+            IMP origUpdAnim = NULL;
+            if (DLG_SwizzleInstanceMethod(barCls, updAnimSel, (IMP)hook_updateTabBarButtonsAnim, &origUpdAnim)) {
+                gOrigUpdateTabBarButtonsAnim = (void (*)(UIView *, SEL, id, BOOL))origUpdAnim;
+            }
         }
     }
 
     Class tbcCls = NSClassFromString(@"AWENormalModeTabBarController");
     if (tbcCls) {
-        IMP origTBC = NULL;
-        if (DLG_SwizzleInstanceMethod(tbcCls, @selector(viewDidLayoutSubviews), (IMP)hook_tbcViewDidLayoutSubviews, &origTBC)) {
-            gOrigTBCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origTBC;
+        if (!gOrigTBCViewDidLayoutSubviews) {
+            IMP origTBC = NULL;
+            if (DLG_SwizzleInstanceMethod(tbcCls, @selector(viewDidLayoutSubviews), (IMP)hook_tbcViewDidLayoutSubviews, &origTBC)) {
+                gOrigTBCViewDidLayoutSubviews = (void (*)(UIViewController *, SEL))origTBC;
+            }
         }
-        SEL sepSel = NSSelectorFromString(@"updateBottomTabSeparatorLineHidden:");
-        if (class_getInstanceMethod(tbcCls, sepSel)) {
-            IMP origSep = NULL;
-            if (DLG_SwizzleInstanceMethod(tbcCls, sepSel, (IMP)hook_updateBottomTabSeparatorLineHidden, &origSep)) {
-                gOrigUpdateSepHidden = (void (*)(UIViewController *, SEL, BOOL))origSep;
+        if (!gOrigUpdateSepHidden) {
+            SEL sepSel = NSSelectorFromString(@"updateBottomTabSeparatorLineHidden:");
+            if (class_getInstanceMethod(tbcCls, sepSel)) {
+                IMP origSep = NULL;
+                if (DLG_SwizzleInstanceMethod(tbcCls, sepSel, (IMP)hook_updateBottomTabSeparatorLineHidden, &origSep)) {
+                    gOrigUpdateSepHidden = (void (*)(UIViewController *, SEL, BOOL))origSep;
+                }
             }
         }
     }
 
-    SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");
-    Method m = class_getInstanceMethod(barCls, switchSel);
-    if (m && method_getNumberOfArguments(m) == 4) {
-        char *argType = method_copyArgumentType(m, 2);
-        if (argType && argType[0] == 'd') {
-            IMP orig = NULL;
-            if (DLG_SwizzleInstanceMethod(barCls, switchSel, (IMP)hook_switchToLightModeDouble, &orig)) {
-                gOrigSwitchLightModeDouble = (void (*)(UIView *, SEL, double, id))orig;
+    if (!gOrigSwitchLightModeDouble && !gOrigSwitchLightModeFloat) {
+        SEL switchSel = NSSelectorFromString(@"switchToLightModeWithProgress:businessID:");
+        Method m = class_getInstanceMethod(barCls, switchSel);
+        if (m && method_getNumberOfArguments(m) == 4) {
+            char *argType = method_copyArgumentType(m, 2);
+            if (argType && argType[0] == 'd') {
+                IMP orig = NULL;
+                if (DLG_SwizzleInstanceMethod(barCls, switchSel, (IMP)hook_switchToLightModeDouble, &orig)) {
+                    gOrigSwitchLightModeDouble = (void (*)(UIView *, SEL, double, id))orig;
+                }
+            } else if (argType && argType[0] == 'f') {
+                IMP orig = NULL;
+                if (DLG_SwizzleInstanceMethod(barCls, switchSel, (IMP)hook_switchToLightModeFloat, &orig)) {
+                    gOrigSwitchLightModeFloat = (void (*)(UIView *, SEL, float, id))orig;
+                }
             }
-        } else if (argType && argType[0] == 'f') {
-            IMP orig = NULL;
-            if (DLG_SwizzleInstanceMethod(barCls, switchSel, (IMP)hook_switchToLightModeFloat, &orig)) {
-                gOrigSwitchLightModeFloat = (void (*)(UIView *, SEL, float, id))orig;
-            }
+            if (argType) free(argType);
         }
-        if (argType) free(argType);
     }
 
     Class feedTableCls = NSClassFromString(@"AWEFeedTableView");
-    if (feedTableCls) {
+    if (feedTableCls && !gOrigFeedSetFrame) {
         IMP orig = NULL;
         if (DLG_SwizzleInstanceMethod(feedTableCls, @selector(setFrame:), (IMP)hook_feedSetFrame, &orig)) {
             gOrigFeedSetFrame = (void (*)(UIView *, SEL, CGRect))orig;
@@ -1993,28 +2390,34 @@ void DLG_InstallDouyinTabBarAdapter(void) {
 
     Class feedTVCCls = NSClassFromString(@"AWEFeedTableViewController");
     if (feedTVCCls) {
-        IMP origLayoutTVC = NULL;
-        if (DLG_SwizzleInstanceMethod(feedTVCCls, @selector(viewDidLayoutSubviews), (IMP)hook_feedTVCViewDidLayout, &origLayoutTVC)) {
-            gOrigFeedTVCViewDidLayout = (void (*)(UIViewController *, SEL))origLayoutTVC;
-        }
-        SEL hSel = @selector(tableView:heightForRowAtIndexPath:);
-        if (class_getInstanceMethod(feedTVCCls, hSel)) {
-            IMP origH = NULL;
-            if (DLG_SwizzleInstanceMethod(feedTVCCls, hSel, (IMP)hook_feedHeightForRow, &origH)) {
-                gOrigFeedHeightForRow = (CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))origH;
+        if (!gOrigFeedTVCViewDidLayout) {
+            IMP origLayoutTVC = NULL;
+            if (DLG_SwizzleInstanceMethod(feedTVCCls, @selector(viewDidLayoutSubviews), (IMP)hook_feedTVCViewDidLayout, &origLayoutTVC)) {
+                gOrigFeedTVCViewDidLayout = (void (*)(UIViewController *, SEL))origLayoutTVC;
             }
         }
-        SEL wdSel = @selector(tableView:willDisplayCell:forRowAtIndexPath:);
-        if (class_getInstanceMethod(feedTVCCls, wdSel)) {
-            IMP origWD = NULL;
-            if (DLG_SwizzleInstanceMethod(feedTVCCls, wdSel, (IMP)hook_feedWillDisplayCell, &origWD)) {
-                gOrigFeedWillDisplayCell = (void (*)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *))origWD;
+        if (!gOrigFeedHeightForRow) {
+            SEL hSel = @selector(tableView:heightForRowAtIndexPath:);
+            if (class_getInstanceMethod(feedTVCCls, hSel)) {
+                IMP origH = NULL;
+                if (DLG_SwizzleInstanceMethod(feedTVCCls, hSel, (IMP)hook_feedHeightForRow, &origH)) {
+                    gOrigFeedHeightForRow = (CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))origH;
+                }
+            }
+        }
+        if (!gOrigFeedWillDisplayCell) {
+            SEL wdSel = @selector(tableView:willDisplayCell:forRowAtIndexPath:);
+            if (class_getInstanceMethod(feedTVCCls, wdSel)) {
+                IMP origWD = NULL;
+                if (DLG_SwizzleInstanceMethod(feedTVCCls, wdSel, (IMP)hook_feedWillDisplayCell, &origWD)) {
+                    gOrigFeedWillDisplayCell = (void (*)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *))origWD;
+                }
             }
         }
     }
 
     Class interactionCls = NSClassFromString(@"AWEPlayInteractionViewController");
-    if (interactionCls) {
+    if (interactionCls && !gOrigInteractionViewDidLayout) {
         IMP origInt = NULL;
         if (DLG_SwizzleInstanceMethod(interactionCls, @selector(viewDidLayoutSubviews), (IMP)hook_interactionViewDidLayout, &origInt)) {
             gOrigInteractionViewDidLayout = (void (*)(UIViewController *, SEL))origInt;
@@ -2023,14 +2426,42 @@ void DLG_InstallDouyinTabBarAdapter(void) {
 
     Class progCls = NSClassFromString(@"AWEDPlayerProgressContainerView");
     if (progCls) {
-        IMP origProg = NULL;
-        if (DLG_SwizzleInstanceMethod(progCls, @selector(layoutSubviews), (IMP)hook_progressContainerLayoutSubviews, &origProg)) {
-            gOrigProgressContainerLayout = (void (*)(UIView *, SEL))origProg;
+        if (!gOrigProgressContainerLayout) {
+            IMP origProg = NULL;
+            if (DLG_SwizzleInstanceMethod(progCls, @selector(layoutSubviews), (IMP)hook_progressContainerLayoutSubviews, &origProg)) {
+                gOrigProgressContainerLayout = (void (*)(UIView *, SEL))origProg;
+            }
+        }
+        if (!gOrigProgressContainerDidMoveToWindow) {
+            IMP origMove = NULL;
+            if (DLG_SwizzleInstanceMethod(progCls, @selector(didMoveToWindow), (IMP)hook_progressContainerDidMoveToWindow, &origMove)) {
+                gOrigProgressContainerDidMoveToWindow = (void (*)(UIView *, SEL))origMove;
+            }
+        }
+        if (!gOrigProgressContainerSetHidden) {
+            IMP origHid = NULL;
+            if (DLG_SwizzleInstanceMethod(progCls, @selector(setHidden:), (IMP)hook_progressContainerSetHidden, &origHid)) {
+                gOrigProgressContainerSetHidden = (void (*)(UIView *, SEL, BOOL))origHid;
+            }
+        }
+        if (!gOrigProgressContainerSetAlpha) {
+            IMP origAlp = NULL;
+            if (DLG_SwizzleInstanceMethod(progCls, @selector(setAlpha:), (IMP)hook_progressContainerSetAlpha, &origAlp)) {
+                gOrigProgressContainerSetAlpha = (void (*)(UIView *, SEL, CGFloat))origAlp;
+            }
+        }
+    }
+
+    Class sliderCls = NSClassFromString(@"AWEFeedProgressSlider");
+    if (sliderCls && !gOrigSliderLayout) {
+        IMP origSlider = NULL;
+        if (DLG_SwizzleInstanceMethod(sliderCls, @selector(layoutSubviews), (IMP)hook_sliderLayoutSubviews, &origSlider)) {
+            gOrigSliderLayout = (void (*)(UIView *, SEL))origSlider;
         }
     }
 
     Class dcFeedCls = NSClassFromString(@"AWEDCFeedListViewController");
-    if (dcFeedCls) {
+    if (dcFeedCls && !gOrigDCFeedViewDidLayout) {
         IMP origDC = NULL;
         if (DLG_SwizzleInstanceMethod(dcFeedCls, @selector(viewDidLayoutSubviews), (IMP)hook_dcFeedViewDidLayout, &origDC)) {
             gOrigDCFeedViewDidLayout = (void (*)(UIViewController *, SEL))origDC;
@@ -2039,32 +2470,58 @@ void DLG_InstallDouyinTabBarAdapter(void) {
 
     Class livePreCls = NSClassFromString(@"AWELiveNewPreStreamViewController");
     if (livePreCls) {
-        IMP origLive = NULL;
-        if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
-            gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
-        }
-        SEL prepSel = NSSelectorFromString(@"prepareForElementsDisplay");
-        if (class_getInstanceMethod(livePreCls, prepSel)) {
-            IMP origPrep = NULL;
-            if (DLG_SwizzleInstanceMethod(livePreCls, prepSel, (IMP)hook_livePreStreamPrepareDisplay, &origPrep)) {
-                gOrigLivePreStreamPrepareDisplay = (void (*)(UIViewController *, SEL))origPrep;
+        if (!gOrigLivePreStreamViewDidLayout) {
+            IMP origLive = NULL;
+            if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidLayoutSubviews), (IMP)hook_livePreStreamViewDidLayout, &origLive)) {
+                gOrigLivePreStreamViewDidLayout = (void (*)(UIViewController *, SEL))origLive;
             }
         }
-        SEL ctrSel = NSSelectorFromString(@"layoutCenterContainer");
-        if (class_getInstanceMethod(livePreCls, ctrSel)) {
-            IMP origCtr = NULL;
-            if (DLG_SwizzleInstanceMethod(livePreCls, ctrSel, (IMP)hook_livePreStreamLayoutCenter, &origCtr)) {
-                gOrigLivePreStreamLayoutCenter = (void (*)(UIViewController *, SEL))origCtr;
+        if (!gOrigLivePreStreamPrepareDisplay) {
+            SEL prepSel = NSSelectorFromString(@"prepareForElementsDisplay");
+            if (class_getInstanceMethod(livePreCls, prepSel)) {
+                IMP origPrep = NULL;
+                if (DLG_SwizzleInstanceMethod(livePreCls, prepSel, (IMP)hook_livePreStreamPrepareDisplay, &origPrep)) {
+                    gOrigLivePreStreamPrepareDisplay = (void (*)(UIViewController *, SEL))origPrep;
+                }
             }
         }
-        IMP origAppear = NULL;
-        if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidAppear:), (IMP)hook_livePreStreamViewDidAppear, &origAppear)) {
-            gOrigLivePreStreamViewDidAppear = (void (*)(UIViewController *, SEL, BOOL))origAppear;
+        if (!gOrigLivePreStreamLayoutCenter) {
+            SEL ctrSel = NSSelectorFromString(@"layoutCenterContainer");
+            if (class_getInstanceMethod(livePreCls, ctrSel)) {
+                IMP origCtr = NULL;
+                if (DLG_SwizzleInstanceMethod(livePreCls, ctrSel, (IMP)hook_livePreStreamLayoutCenter, &origCtr)) {
+                    gOrigLivePreStreamLayoutCenter = (void (*)(UIViewController *, SEL))origCtr;
+                }
+            }
+        }
+        if (!gOrigLivePreStreamViewDidAppear) {
+            IMP origAppear = NULL;
+            if (DLG_SwizzleInstanceMethod(livePreCls, @selector(viewDidAppear:), (IMP)hook_livePreStreamViewDidAppear, &origAppear)) {
+                gOrigLivePreStreamViewDidAppear = (void (*)(UIViewController *, SEL, BOOL))origAppear;
+            }
+        }
+        if (!gOrigLiveSetHiddenGradient) {
+            SEL hidGradSel = NSSelectorFromString(@"setShouldHiddenGradientContainerView:");
+            if (class_getInstanceMethod(livePreCls, hidGradSel)) {
+                IMP origHG = NULL;
+                if (DLG_SwizzleInstanceMethod(livePreCls, hidGradSel, (IMP)hook_liveSetHiddenGradient, &origHG)) {
+                    gOrigLiveSetHiddenGradient = (void (*)(UIViewController *, SEL, BOOL))origHG;
+                }
+            }
+        }
+        if (!gOrigLiveUpdateBottomGradient) {
+            SEL updGradSel = NSSelectorFromString(@"updateBottomGradientViewFromColor:toColor:height:");
+            if (class_getInstanceMethod(livePreCls, updGradSel)) {
+                IMP origUG = NULL;
+                if (DLG_SwizzleInstanceMethod(livePreCls, updGradSel, (IMP)hook_liveUpdateBottomGradient, &origUG)) {
+                    gOrigLiveUpdateBottomGradient = (void (*)(UIViewController *, SEL, id, id, double))origUG;
+                }
+            }
         }
     }
 
     Class liveStreamViewCls = NSClassFromString(@"AWELivePreStreamView");
-    if (liveStreamViewCls) {
+    if (liveStreamViewCls && !gOrigLiveStreamViewLayout) {
         IMP origStream = NULL;
         if (DLG_SwizzleInstanceMethod(liveStreamViewCls, @selector(layoutSubviews), (IMP)hook_liveStreamViewLayout, &origStream)) {
             gOrigLiveStreamViewLayout = (void (*)(UIView *, SEL))origStream;
@@ -2072,7 +2529,7 @@ void DLG_InstallDouyinTabBarAdapter(void) {
     }
 
     Class mallCls = NSClassFromString(@"AWEECNewBottomMallViewController");
-    if (mallCls) {
+    if (mallCls && !gOrigMallViewDidLayout) {
         IMP origMall = NULL;
         if (DLG_SwizzleInstanceMethod(mallCls, @selector(viewDidLayoutSubviews), (IMP)hook_mallViewDidLayout, &origMall)) {
             gOrigMallViewDidLayout = (void (*)(UIViewController *, SEL))origMall;
@@ -2084,7 +2541,7 @@ static void DLG_RefreshInView(UIView *view, Class barCls) {
     if (view.tag == DLGNativeTabBarTag) return;
     if (barCls && [view isKindOfClass:barCls]) {
         DLG_ApplyAdapterToBar(view);
-        [view setNeedsLayout];
+        return;
     }
     for (UIView *sub in view.subviews) {
         DLG_RefreshInView(sub, barCls);

@@ -12,8 +12,12 @@ static BOOL DLG_SwizzleMethod(Class cls, SEL sel, IMP newIMP, IMP *outOrigIMP, B
         : class_getInstanceMethod(cls, sel);
     if (!method) return NO;
 
+    IMP curIMP = method_getImplementation(method);
+    if (curIMP == newIMP) {
+        return NO;
+    }
     if (outOrigIMP) {
-        *outOrigIMP = method_getImplementation(method);
+        *outOrigIMP = curIMP;
     }
 
     const char *typeEncoding = method_getTypeEncoding(method);
