@@ -20,6 +20,8 @@ static const void *kDLGPlusExtractedKey     = &kDLGPlusExtractedKey;
 static const void *kDLGPlusLightKey         = &kDLGPlusLightKey;
 static const void *kDLGPlusRetryTickKey     = &kDLGPlusRetryTickKey;
 static const void *kDLGPlusOverlayKey       = &kDLGPlusOverlayKey;
+static const void *kDLGPlusImageViewKey     = &kDLGPlusImageViewKey;
+static const void *kDLGPlusMidFadeKey       = &kDLGPlusMidFadeKey;
 static const void *kDLGLiveShiftedKey       = &kDLGLiveShiftedKey;
 static const void *kDLGLastAdjustTickKey    = &kDLGLastAdjustTickKey;
 static const void *kDLGAdjustBurstCountKey  = &kDLGAdjustBurstCountKey;
@@ -133,6 +135,11 @@ static void DLG_RemoveAdapterFromBar(UIView *bar) {
     if (plusOverlay) {
         [plusOverlay removeFromSuperview];
         objc_setAssociatedObject(bar, kDLGPlusOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIImageView *plusImgView = objc_getAssociatedObject(bar, kDLGPlusImageViewKey);
+    if (plusImgView) {
+        [plusImgView removeFromSuperview];
+        objc_setAssociatedObject(bar, kDLGPlusImageViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     DLG_RestoreViewStates(bar);
 }
@@ -434,47 +441,83 @@ static BOOL DLG_IsPlusButton(UIView *btn) {
     return NO;
 }
 
-static BOOL DLG_CollectVisualIconRect(UIView *view, UIView *root, CGRect *outRect, NSUInteger depth) {
-    if (!view || depth > 5) return NO;
-    if (view != root && (view.hidden || view.alpha <= 0.05)) return NO;
-    NSString *cls = NSStringFromClass([view class]);
-    if ([cls containsString:@"Badge"] || [cls containsString:@"TransitionBackground"]) return NO;
+static BOOL DLG_ScanOpaqueBBox(CGImageRef srcCG, CGRect *outPxRect, BOOL *outCornersOpaque) {
+    if (!srcCG) return NO;
+    size_t wPx = CGImageGetWidth(srcCG);
+    size_t hPx = CGImageGetHeight(srcCG);
+    if (wPx < 4 || hPx < 4 || wPx > 2048 || hPx > 2048) return NO;
 
-    BOOL found = NO;
-    if (view != root && view.bounds.size.width >= 6.0 && view.bounds.size.height >= 6.0) {
-        BOOL hasVisual = ([view isKindOfClass:[UIImageView class]] && ((UIImageView *)view).image != nil) ||
-                         ([view isKindOfClass:[UIButton class]] && ((UIButton *)view).currentImage != nil) ||
-                         !DLG_ColorIsClear(view.backgroundColor) ||
-                         view.layer.backgroundColor != NULL ||
-                         view.layer.borderWidth > 0.1 ||
-                         view.layer.contents != nil;
-        if (hasVisual) {
-            CGRect r = [view convertRect:view.bounds toView:root];
-            if (r.size.width <= 64.0 && r.size.height <= 48.0 && CGRectIntersectsRect(r, root.bounds)) {
-                *outRect = found ? CGRectUnion(*outRect, r) : r;
-                found = YES;
+    uint8_t *buf = (uint8_t *)calloc(wPx * hPx, 4);
+    if (!buf) return NO;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, wPx, hPx, 8, wPx * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        return NO;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)wPx, (CGFloat)hPx), srcCG);
+    CGContextRelease(ctx);
+
+    size_t tl = buf[3];
+    size_t tr = buf[(wPx - 1) * 4 + 3];
+    size_t bl = buf[((hPx - 1) * wPx) * 4 + 3];
+    size_t br = buf[((hPx - 1) * wPx + (wPx - 1)) * 4 + 3];
+    if (outCornersOpaque) {
+        *outCornersOpaque = (tl > 200 && tr > 200 && bl > 200 && br > 200);
+    }
+
+    size_t minX = wPx, minY = hPx, maxX = 0, maxY = 0;
+    BOOL any = NO;
+    for (size_t y = 0; y < hPx; y++) {
+        const uint8_t *row = buf + y * wPx * 4;
+        for (size_t x = 0; x < wPx; x++) {
+            if (row[x * 4 + 3] > 10) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                any = YES;
             }
         }
     }
-    for (UIView *sub in view.subviews) {
-        CGRect subR = CGRectZero;
-        if (DLG_CollectVisualIconRect(sub, root, &subR, depth + 1)) {
-            *outRect = found ? CGRectUnion(*outRect, subR) : subR;
-            found = YES;
-        }
+    free(buf);
+    if (!any || maxX < minX || maxY < minY) return NO;
+    if (outPxRect) {
+        *outPxRect = CGRectMake((CGFloat)minX, (CGFloat)minY,
+                                (CGFloat)(maxX - minX + 1), (CGFloat)(maxY - minY + 1));
     }
-    return found;
+    return YES;
 }
 
-static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
+static UIImage *DLG_ExtractPlusImage(UIView *hostBar, UIView *plusBtn, BOOL isLightNow, BOOL *outExtracted) {
     if (outExtracted) *outExtracted = NO;
     if (plusBtn && plusBtn.bounds.size.width >= 20.0 && plusBtn.bounds.size.height >= 16.0) {
         BOOL wasHidden = plusBtn.hidden;
         CGFloat wasAlpha = plusBtn.alpha;
+        UIColor *curBg = plusBtn.backgroundColor;
+        UIColor *curLayerColor = plusBtn.layer.backgroundColor ? [UIColor colorWithCGColor:plusBtn.layer.backgroundColor] : nil;
         NSMutableArray<NSDictionary *> *savedSubs = [NSMutableArray array];
         @try {
+            if (hostBar) {
+                NSMapTable<UIView *, NSDictionary *> *savedMap = objc_getAssociatedObject(hostBar, kDLGSavedStateKey);
+                NSDictionary *entry = savedMap ? [savedMap objectForKey:plusBtn] : nil;
+                if (entry) {
+                    id origBg = entry[@"bg"];
+                    id origLayerBg = entry[@"layerBg"];
+                    if (origBg && origBg != [NSNull null]) {
+                        plusBtn.backgroundColor = (UIColor *)origBg;
+                    }
+                    if (origLayerBg && origLayerBg != [NSNull null]) {
+                        plusBtn.layer.backgroundColor = ((UIColor *)origLayerBg).CGColor;
+                    }
+                }
+            }
             if (wasHidden) plusBtn.hidden = NO;
             if (wasAlpha < 0.99) plusBtn.alpha = 1.0;
+
             NSMutableArray<UIView *> *aq = [NSMutableArray arrayWithArray:plusBtn.subviews];
             while (aq.count > 0) {
                 UIView *av = aq.firstObject;
@@ -495,27 +538,49 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
                 [aq addObjectsFromArray:av.subviews];
             }
 
-            CGRect iconRect = CGRectZero;
-            BOOL hasRect = DLG_CollectVisualIconRect(plusBtn, plusBtn, &iconRect, 0);
-            if (hasRect && iconRect.size.width >= 14.0 && iconRect.size.height >= 12.0) {
-                iconRect = CGRectIntersection(plusBtn.bounds, CGRectInset(iconRect, -1.0, -1.0));
-                CGSize maxTarget = CGSizeMake(48.0, 34.0);
-                CGFloat scale = MIN(1.25, MIN(maxTarget.width / iconRect.size.width, maxTarget.height / iconRect.size.height));
-                CGSize outSize = CGSizeMake(ceil(iconRect.size.width * scale), ceil(iconRect.size.height * scale));
-                if (outSize.width >= 14.0 && outSize.height >= 12.0) {
-                    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-                    fmt.opaque = NO;
-                    fmt.scale = 0.0;
-                    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:outSize format:fmt];
-                    UIImage *rendered = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
-                        CGContextRef cg = ctx.CGContext;
-                        CGContextScaleCTM(cg, scale, scale);
-                        CGContextTranslateCTM(cg, -iconRect.origin.x, -iconRect.origin.y);
-                        [plusBtn.layer renderInContext:cg];
-                    }];
-                    if (rendered && rendered.size.width >= 14.0) {
+            CGFloat scale = UIScreen.mainScreen.scale;
+            if (scale < 1.0) scale = 3.0;
+            CGSize boundsSize = plusBtn.bounds.size;
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.opaque = NO;
+            fmt.scale = scale;
+            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:boundsSize format:fmt];
+            UIImage *rendered = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+                [plusBtn.layer renderInContext:ctx.CGContext];
+            }];
+
+            CGRect pxRect = CGRectZero;
+            BOOL cornersOpaque = NO;
+            BOOL ok = DLG_ScanOpaqueBBox(rendered.CGImage, &pxRect, &cornersOpaque);
+            if (ok && cornersOpaque) {
+                // Full-button opaque background came from host container; clear it and capture inner icon.
+                plusBtn.backgroundColor = [UIColor clearColor];
+                plusBtn.layer.backgroundColor = NULL;
+                rendered = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+                    [plusBtn.layer renderInContext:ctx.CGContext];
+                }];
+                pxRect = CGRectZero;
+                cornersOpaque = NO;
+                ok = DLG_ScanOpaqueBBox(rendered.CGImage, &pxRect, &cornersOpaque);
+            }
+
+            if (ok && !cornersOpaque && rendered.CGImage) {
+                CGFloat wPx = (CGFloat)CGImageGetWidth(rendered.CGImage);
+                CGFloat hPx = (CGFloat)CGImageGetHeight(rendered.CGImage);
+                CGFloat pad = ceil(scale);
+                CGRect padded = CGRectIntersection(
+                    CGRectMake(0.0, 0.0, wPx, hPx),
+                    CGRectInset(pxRect, -pad, -pad));
+                CGFloat ptW = padded.size.width / scale;
+                CGFloat ptH = padded.size.height / scale;
+                if (ptW >= 14.0 && ptH >= 12.0) {
+                    CGImageRef cropped = CGImageCreateWithImageInRect(rendered.CGImage, padded);
+                    if (cropped) {
+                        UIImage *outImg = [[UIImage imageWithCGImage:cropped scale:scale orientation:UIImageOrientationUp]
+                            imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+                        CGImageRelease(cropped);
                         if (outExtracted) *outExtracted = YES;
-                        return [rendered imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+                        return outImg;
                     }
                 }
             }
@@ -528,16 +593,84 @@ static UIImage *DLG_ExtractPlusImage(UIView *plusBtn, BOOL *outExtracted) {
             }
             plusBtn.hidden = wasHidden;
             plusBtn.alpha = wasAlpha;
+            plusBtn.backgroundColor = curBg;
+            plusBtn.layer.backgroundColor = curLayerColor ? curLayerColor.CGColor : NULL;
         }
     }
 
-    static UIImage *sFallbackPlusImg = nil;
-    if (!sFallbackPlusImg) {
-        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:21.0
-                                                                                          weight:UIImageSymbolWeightSemibold];
-        sFallbackPlusImg = [UIImage systemImageNamed:@"plus.app.fill" withConfiguration:cfg];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                                                      weight:UIImageSymbolWeightSemibold];
+    UIImage *sym = [UIImage systemImageNamed:@"plus.app.fill" withConfiguration:cfg];
+    UIColor *tint = isLightNow ? [UIColor colorWithRed:22.0/255.0 green:24.0/255.0 blue:35.0/255.0 alpha:1.0]
+                               : [UIColor whiteColor];
+    return [sym imageWithTintColor:tint renderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static UIImage *DLG_TransparentSpacerImage(CGSize size) {
+    CGSize sz = CGSizeMake(MAX(28.0, ceil(size.width)), MAX(22.0, ceil(size.height)));
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    fmt.scale = 1.0;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    UIImage *blank = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+        (void)ctx;
+    }];
+    return [blank imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static CGRect DLG_FindSlotRectInNativeBar(UITabBar *nativeBar, NSUInteger slotIdx, NSUInteger totalCount, UIView *hostContainer, CGRect fallbackBarFrame) {
+    if (nativeBar && hostContainer && totalCount > 0 && slotIdx < totalCount) {
+        NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeBar];
+        NSUInteger vis = 0;
+        while (q.count > 0 && vis < 96) {
+            UIView *v = q.firstObject;
+            [q removeObjectAtIndex:0];
+            vis++;
+            if (v != nativeBar && !v.hidden && v.alpha > 0.05) {
+                NSString *cls = NSStringFromClass([v class]);
+                if ([cls containsString:@"_UITabButton"] ||
+                    [cls containsString:@"_UITabBarButton"]) {
+                    CGRect r = [v convertRect:v.bounds toView:hostContainer];
+                    if (r.size.width > 12.0 && r.size.height > 12.0) {
+                        [rects addObject:[NSValue valueWithCGRect:r]];
+                    }
+                    continue;
+                }
+            }
+            [q addObjectsFromArray:v.subviews];
+        }
+        if (rects.count > 0) {
+            [rects sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+                CGFloat ax = CGRectGetMinX([a CGRectValue]);
+                CGFloat bx = CGRectGetMinX([b CGRectValue]);
+                if (ax < bx) return NSOrderedAscending;
+                if (ax > bx) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            NSMutableArray<NSValue *> *dedup = [NSMutableArray array];
+            for (NSValue *val in rects) {
+                CGRect r = [val CGRectValue];
+                if (dedup.count == 0) {
+                    [dedup addObject:val];
+                } else {
+                    CGRect prev = [dedup.lastObject CGRectValue];
+                    if (fabs(r.origin.x - prev.origin.x) >= 4.0) {
+                        [dedup addObject:val];
+                    }
+                }
+            }
+            if (dedup.count == totalCount && slotIdx < dedup.count) {
+                return [dedup[slotIdx] CGRectValue];
+            }
+        }
     }
-    return sFallbackPlusImg;
+    CGFloat horizPad = (fallbackBarFrame.size.width > 340.0) ? 21.0 : 12.0;
+    CGFloat platterW = MAX(40.0, fallbackBarFrame.size.width - horizPad * 2.0);
+    CGFloat itemW = platterW / (CGFloat)MAX((NSUInteger)1, totalCount);
+    return CGRectMake(fallbackBarFrame.origin.x + horizPad + itemW * slotIdx,
+                      fallbackBarFrame.origin.y + 4.0,
+                      itemW, 54.0);
 }
 
 static NSString *DLG_ReadBadgeValue(UIView *button) {
@@ -581,38 +714,6 @@ static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
     return hostTitle;
 }
 
-
-
-// Home icon matching candidate 2: plain house, no chimney/eaves.
-static UIImage *DLG_HomeIcon(BOOL selected) {
-    CGSize size = CGSizeMake(28, 28);
-    UIGraphicsBeginImageContextWithOptions(size, NO, 0);
-    [[UIColor blackColor] set];
-    UIBezierPath *house = [UIBezierPath bezierPath];
-    [house moveToPoint:CGPointMake(14, 3.5)];
-    [house addLineToPoint:CGPointMake(24.5, 12.8)];
-    [house addLineToPoint:CGPointMake(22.2, 12.8)];
-    [house addLineToPoint:CGPointMake(22.2, 24.5)];
-    [house addLineToPoint:CGPointMake(16.8, 24.5)];
-    [house addLineToPoint:CGPointMake(16.8, 17.5)];
-    [house addLineToPoint:CGPointMake(11.2, 17.5)];
-    [house addLineToPoint:CGPointMake(11.2, 24.5)];
-    [house addLineToPoint:CGPointMake(5.8, 24.5)];
-    [house addLineToPoint:CGPointMake(5.8, 12.8)];
-    [house addLineToPoint:CGPointMake(3.5, 12.8)];
-    [house closePath];
-    if (selected) {
-        [house fill];
-    } else {
-        house.lineWidth = 1.9;
-        house.lineJoinStyle = kCGLineJoinRound;
-        [house stroke];
-    }
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
 static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     NSString *name = @"house";
     if ([title containsString:@"返回"]) {
@@ -620,7 +721,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        return DLG_HomeIcon(selected);
+        name = selected ? @"house.fill" : @"house";
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
@@ -944,8 +1045,36 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return YES;
 }
 
+- (void)handlePlusOverlayTouchDown:(UIButton *)sender {
+    UIView *hostBar = self.hostBar;
+    UIImageView *imgView = hostBar ? objc_getAssociatedObject(hostBar, kDLGPlusImageViewKey) : nil;
+    if (!imgView && [sender.subviews.firstObject isKindOfClass:[UIImageView class]]) {
+        imgView = (UIImageView *)sender.subviews.firstObject;
+    }
+    if ([imgView isKindOfClass:[UIImageView class]]) {
+        [UIView animateWithDuration:0.08 animations:^{
+            imgView.transform = CGAffineTransformMakeScale(0.92, 0.92);
+            imgView.alpha = 0.78;
+        }];
+    }
+}
+
+- (void)handlePlusOverlayTouchCancel:(UIButton *)sender {
+    UIView *hostBar = self.hostBar;
+    UIImageView *imgView = hostBar ? objc_getAssociatedObject(hostBar, kDLGPlusImageViewKey) : nil;
+    if (!imgView && [sender.subviews.firstObject isKindOfClass:[UIImageView class]]) {
+        imgView = (UIImageView *)sender.subviews.firstObject;
+    }
+    if ([imgView isKindOfClass:[UIImageView class]]) {
+        [UIView animateWithDuration:0.12 animations:^{
+            imgView.transform = CGAffineTransformIdentity;
+            imgView.alpha = 1.0;
+        }];
+    }
+}
+
 - (void)handlePlusOverlayTap:(UIButton *)sender {
-    (void)sender;
+    [self handlePlusOverlayTouchCancel:sender];
     UIView *hostBar = self.hostBar;
     if (!hostBar) return;
     NSArray<UIView *> *buttons = DLG_OrderedTabButtons(hostBar);
@@ -1193,6 +1322,85 @@ static BOOL DLG_IsOnRootTabScreen(UIView *bar, UITabBarController *tbc) {
     return YES;
 }
 
+static UIButton *DLG_EnsurePlusOverlay(UIView *bar, DLGNativeTabBarDelegate *delegate, UIImageView **outImgView) {
+    UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+    UIImageView *imgView = objc_getAssociatedObject(bar, kDLGPlusImageViewKey);
+    if (!plusOverlay) {
+        plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
+        plusOverlay.backgroundColor = [UIColor clearColor];
+        plusOverlay.adjustsImageWhenHighlighted = NO;
+        [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTouchDown:)
+              forControlEvents:UIControlEventTouchDown];
+        [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTouchCancel:)
+              forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+        [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
+              forControlEvents:UIControlEventTouchUpInside];
+        objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!imgView || imgView.superview != plusOverlay) {
+        imgView = [[UIImageView alloc] init];
+        imgView.contentMode = UIViewContentModeScaleAspectFit;
+        imgView.userInteractionEnabled = NO;
+        [plusOverlay addSubview:imgView];
+        objc_setAssociatedObject(bar, kDLGPlusImageViewKey, imgView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (outImgView) *outImgView = imgView;
+    return plusOverlay;
+}
+
+static void DLG_PositionPlusOverlay(UIView *bar, UITabBar *nativeBar, UIView *hostContainer,
+                                    CGRect targetFrame, NSArray<UIView *> *buttons,
+                                    DLGNativeTabBarDelegate *delegate, BOOL isOnRoot) {
+    if (!bar || !nativeBar || !hostContainer) return;
+    UIImageView *imgView = nil;
+    UIButton *plusOverlay = DLG_EnsurePlusOverlay(bar, delegate, &imgView);
+    NSInteger plusIdx = -1;
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        if (DLG_IsPlusButton(buttons[i])) { plusIdx = (NSInteger)i; break; }
+    }
+    if (plusIdx < 0 || buttons.count == 0 || !isOnRoot) {
+        if (!plusOverlay.hidden) plusOverlay.hidden = YES;
+        return;
+    }
+
+    CGRect slotRect = DLG_FindSlotRectInNativeBar(nativeBar, (NSUInteger)plusIdx, buttons.count, hostContainer, targetFrame);
+    CGFloat minY = MAX(slotRect.origin.y, targetFrame.origin.y + 5.0);
+    CGFloat overlayH = MAX(16.0, CGRectGetMaxY(slotRect) - minY);
+    CGRect desiredOverlay = CGRectMake(slotRect.origin.x, minY, slotRect.size.width, overlayH);
+    if (!CGRectEqualToRect(plusOverlay.frame, desiredOverlay)) {
+        plusOverlay.frame = desiredOverlay;
+    }
+    if (plusOverlay.hidden) plusOverlay.hidden = NO;
+
+    if (plusOverlay.superview != hostContainer) {
+        [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
+    } else {
+        NSUInteger nativeIdx = [hostContainer.subviews indexOfObjectIdenticalTo:nativeBar];
+        NSUInteger plusZ = [hostContainer.subviews indexOfObjectIdenticalTo:plusOverlay];
+        if (nativeIdx != NSNotFound && (plusZ == NSNotFound || plusZ < nativeIdx)) {
+            [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
+        }
+    }
+
+    if (imgView) {
+        CGSize imgSz = imgView.image.size;
+        if (imgSz.width < 4.0 || imgSz.height < 4.0) imgSz = CGSizeMake(38.0, 28.0);
+        CGFloat maxW = MAX(16.0, slotRect.size.width - 4.0);
+        CGFloat maxH = MAX(16.0, slotRect.size.height - 4.0);
+        CGFloat fitScale = MIN(1.0, MIN(maxW / imgSz.width, maxH / imgSz.height));
+        CGSize drawSz = CGSizeMake(round(imgSz.width * fitScale * 2.0) / 2.0,
+                                   round(imgSz.height * fitScale * 2.0) / 2.0);
+        CGPoint centerInOverlay = CGPointMake(CGRectGetMidX(slotRect) - plusOverlay.frame.origin.x,
+                                              CGRectGetMidY(slotRect) - plusOverlay.frame.origin.y);
+        CGRect desiredImgFrame = CGRectMake(centerInOverlay.x - drawSz.width * 0.5,
+                                            centerInOverlay.y - drawSz.height * 0.5,
+                                            drawSz.width, drawSz.height);
+        if (CGAffineTransformIsIdentity(imgView.transform) && !CGRectEqualToRect(imgView.frame, desiredImgFrame)) {
+            imgView.frame = desiredImgFrame;
+        }
+    }
+}
+
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
     if (!bar || !bar.superview || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
@@ -1288,11 +1496,11 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             DLG_ScheduleSync(bar, startupDelays, 3);
         }
 
-        UIButton *plusOverlay = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
+        UIButton *plusOverlayExisting = objc_getAssociatedObject(bar, kDLGPlusOverlayKey);
         if (!isOnRoot && !createdNow && nativeBar.items.count > 0) {
             if (!nativeBar.hidden) nativeBar.hidden = YES;
             if (nativeBar.userInteractionEnabled) nativeBar.userInteractionEnabled = NO;
-            if (plusOverlay && !plusOverlay.hidden) plusOverlay.hidden = YES;
+            if (plusOverlayExisting && !plusOverlayExisting.hidden) plusOverlayExisting.hidden = YES;
             return;
         }
 
@@ -1305,47 +1513,11 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
         DLG_ApplyThemeToNativeTabBar(bar, nativeBar, -1.0);
 
-        // Transparent overlay over plus item: tap triggers host plus without
-        // native selection, so the glass slider never slides onto it.
-        if (!plusOverlay) {
-            plusOverlay = [UIButton buttonWithType:UIButtonTypeCustom];
-            plusOverlay.backgroundColor = [UIColor clearColor];
-            [plusOverlay addTarget:delegate action:@selector(handlePlusOverlayTap:)
-                  forControlEvents:UIControlEventTouchUpInside];
-            objc_setAssociatedObject(bar, kDLGPlusOverlayKey, plusOverlay,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        {
-            NSArray<UIView *> *btnsNow = DLG_OrderedTabButtons(bar);
-            NSInteger plusIdx = -1;
-            for (NSUInteger i = 0; i < btnsNow.count; i++) {
-                if (DLG_IsPlusButton(btnsNow[i])) { plusIdx = (NSInteger)i; break; }
-            }
-            if (plusIdx >= 0 && btnsNow.count > 0 && isOnRoot) {
-                CGFloat itemW = targetFrame.size.width / (CGFloat)btnsNow.count;
-                // Keep top edge at +5pt so progress slider drags right above pill never get intercepted.
-                CGRect desiredOverlay = CGRectMake(targetFrame.origin.x + itemW * plusIdx,
-                                                   targetFrame.origin.y + 5.0, itemW, 52.0);
-                if (!CGRectEqualToRect(plusOverlay.frame, desiredOverlay)) {
-                    plusOverlay.frame = desiredOverlay;
-                }
-                if (plusOverlay.hidden) plusOverlay.hidden = NO;
-                if (plusOverlay.superview != hostContainer) {
-                    [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
-                } else {
-                    NSUInteger nativeIdx = [hostContainer.subviews indexOfObjectIdenticalTo:nativeBar];
-                    NSUInteger plusZ = [hostContainer.subviews indexOfObjectIdenticalTo:plusOverlay];
-                    if (nativeIdx != NSNotFound && (plusZ == NSNotFound || plusZ < nativeIdx)) {
-                        [hostContainer insertSubview:plusOverlay aboveSubview:nativeBar];
-                    }
-                }
-            } else {
-                if (!plusOverlay.hidden) plusOverlay.hidden = YES;
-            }
-        }
-
         NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
         if (buttons.count == 0) return;
+
+        UIImageView *plusImgView = nil;
+        DLG_EnsurePlusOverlay(bar, delegate, &plusImgView);
 
         UIColor *badgeRed = [UIColor colorWithRed:254.0/255.0 green:44.0/255.0 blue:85.0/255.0 alpha:1.0];
         NSInteger syncedBtnIdx = DLG_MappedButtonIndexForTBC(tbc, buttons);
@@ -1358,8 +1530,10 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 UITabBarItem *item = nil;
                 if (DLG_IsPlusButton(btn)) {
                     BOOL extracted = NO;
-                    UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
-                    item = [[UITabBarItem alloc] initWithTitle:nil image:plusImg selectedImage:plusImg];
+                    UIImage *plusImg = DLG_ExtractPlusImage(bar, btn, isLightNow, &extracted);
+                    if (plusImgView) plusImgView.image = plusImg;
+                    UIImage *spacer = DLG_TransparentSpacerImage(plusImg.size);
+                    item = [[UITabBarItem alloc] initWithTitle:nil image:spacer selectedImage:spacer];
                     objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(item, kDLGPlusRetryTickKey, @(NSDate.date.timeIntervalSince1970), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1386,6 +1560,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 [nativeBar setNeedsLayout];
                 [nativeBar layoutIfNeeded];
             }
+            DLG_PositionPlusOverlay(bar, nativeBar, hostContainer, targetFrame, buttons, delegate, isOnRoot);
             return;
         }
 
@@ -1399,14 +1574,19 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 NSNumber *lastRetry = objc_getAssociatedObject(item, kDLGPlusRetryTickKey);
                 NSTimeInterval now = NSDate.date.timeIntervalSince1970;
                 BOOL needExtract = (!wasExtracted || !wasLight || wasLight.boolValue != isLightNow) ||
-                                   (!wasExtracted.boolValue && (!lastRetry || now - lastRetry.doubleValue >= 0.5));
+                                   (!wasExtracted.boolValue && (!lastRetry || now - lastRetry.doubleValue >= 0.25));
                 if (needExtract) {
                     BOOL extracted = NO;
-                    UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
+                    UIImage *plusImg = DLG_ExtractPlusImage(bar, btn, isLightNow, &extracted);
                     objc_setAssociatedObject(item, kDLGPlusRetryTickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    if (extracted || !wasExtracted) {
-                        item.image = plusImg;
-                        item.selectedImage = plusImg;
+                    if (extracted || !wasExtracted || (wasLight && wasLight.boolValue != isLightNow)) {
+                        if (plusImgView) plusImgView.image = plusImg;
+                        if (!item.image || fabs(item.image.size.width - plusImg.size.width) > 3.0 ||
+                            fabs(item.image.size.height - plusImg.size.height) > 3.0) {
+                            UIImage *spacer = DLG_TransparentSpacerImage(plusImg.size);
+                            item.image = spacer;
+                            item.selectedImage = spacer;
+                        }
                         objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                         objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     }
@@ -1429,6 +1609,8 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 item.badgeValue = badge;
             }
         }
+
+        DLG_PositionPlusOverlay(bar, nativeBar, hostContainer, targetFrame, buttons, delegate, isOnRoot);
 
         // 仅当宿主 tbc.selectedIndex 相对上次观测值真正变化时才反向同步，避免把用户刚点击的 Tab 错误拉回 index 0
         if (tbc) {
@@ -1502,28 +1684,40 @@ static void hook_tbcViewDidLayoutSubviews(UIViewController *self, SEL _cmd) {
 static void DLG_HandleLightModeTransition(UIView *bar, double progress) {
     if (!DLG_IsEnabled() || gInAdapterLayout) return;
     gInAdapterLayout = YES;
+    BOOL scheduleSettle = NO;
     @try {
         DLG_HideOriginalSubviews(bar);
         UITabBar *nativeBar = objc_getAssociatedObject(bar, kDLGNativeTabBarKey);
         if (nativeBar) {
             DLG_ApplyThemeToNativeTabBar(bar, nativeBar, progress);
             BOOL isLightNow = DLG_ResolveIsLightMode(bar, progress);
+            BOOL isMidFade = (progress > 0.02 && progress < 0.98);
             NSArray<UIView *> *buttons = DLG_OrderedTabButtons(bar);
+            UIImageView *plusImgView = objc_getAssociatedObject(bar, kDLGPlusImageViewKey);
+            DLGNativeTabBarDelegate *delegate = objc_getAssociatedObject(bar, kDLGNativeDelegateKey);
             for (NSUInteger i = 0; i < buttons.count && i < nativeBar.items.count; i++) {
                 UIView *btn = buttons[i];
                 if (!DLG_IsPlusButton(btn)) continue;
                 UITabBarItem *item = nativeBar.items[i];
                 NSNumber *wasLight = objc_getAssociatedObject(item, kDLGPlusLightKey);
                 NSNumber *wasExtracted = objc_getAssociatedObject(item, kDLGPlusExtractedKey);
-                if (!wasExtracted || !wasExtracted.boolValue || !wasLight || wasLight.boolValue != isLightNow) {
+                NSNumber *wasMidFade = objc_getAssociatedObject(item, kDLGPlusMidFadeKey);
+                BOOL themeFlipped = (!wasLight || wasLight.boolValue != isLightNow);
+                BOOL settledAfterMid = (wasMidFade && wasMidFade.boolValue && !isMidFade);
+                if (!wasExtracted || !wasExtracted.boolValue || themeFlipped || settledAfterMid) {
                     BOOL extracted = NO;
-                    UIImage *plusImg = DLG_ExtractPlusImage(btn, &extracted);
-                    if (extracted) {
-                        item.image = plusImg;
-                        item.selectedImage = plusImg;
-                        objc_setAssociatedObject(item, kDLGPlusExtractedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    UIImage *plusImg = DLG_ExtractPlusImage(bar, btn, isLightNow, &extracted);
+                    if (extracted || !wasExtracted || themeFlipped) {
+                        if (plusImgView) plusImgView.image = plusImg;
+                        objc_setAssociatedObject(item, kDLGPlusExtractedKey, @(extracted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                         objc_setAssociatedObject(item, kDLGPlusLightKey, @(isLightNow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        [nativeBar setNeedsLayout];
+                        objc_setAssociatedObject(item, kDLGPlusMidFadeKey, @(isMidFade), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        UITabBarController *tbc = DLG_FindOwningTabBarController(bar);
+                        DLG_PositionPlusOverlay(bar, nativeBar, bar.superview, nativeBar.frame, buttons, delegate,
+                                                DLG_IsOnRootTabScreen(bar, tbc));
+                    }
+                    if (themeFlipped) {
+                        scheduleSettle = YES;
                     }
                 }
                 break;
@@ -1531,6 +1725,10 @@ static void DLG_HandleLightModeTransition(UIView *bar, double progress) {
         }
     } @finally {
         gInAdapterLayout = NO;
+    }
+    if (scheduleSettle) {
+        static const double settleDelays[1] = { 0.15 };
+        DLG_ScheduleSync(bar, settleDelays, 1);
     }
 }
 
