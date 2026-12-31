@@ -1,0 +1,82 @@
+name: Release dylib
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 标签（例如 v1.0.1）"
+        required: true
+        default: "v1.0.1"
+      run_id:
+        description: "可选：指定 build-dylib.yml 的 Run ID（留空则使用最新成功构建）"
+        required: false
+        default: ""
+      notes:
+        description: "可选：自定义 Release 说明（留空则自动生成）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download dylib from build workflow artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${INPUT_RUN_ID}"
+          if [ -z "${RUN_ID}" ]; then
+            RUN_ID="$(gh run list -R "${GITHUB_REPOSITORY}" --workflow build-dylib.yml --branch main --status success -L 1 --json databaseId --jq '.[0].databaseId // empty')"
+          fi
+          if [ -z "${RUN_ID}" ]; then
+            echo "未找到成功的 build-dylib.yml 构建记录" >&2
+            exit 1
+          fi
+          echo "Using build run ID: ${RUN_ID}"
+          rm -rf release-dist && mkdir -p release-dist
+          gh run download "${RUN_ID}" -R "${GITHUB_REPOSITORY}" --pattern '*-dylib' -D release-dist
+          DYLIB_PATH="$(find release-dist -maxdepth 2 -type f -name '*.dylib' | head -n 1)"
+          if [ -z "${DYLIB_PATH}" ]; then
+            echo "未在构建产物中找到 .dylib 文件" >&2
+            exit 1
+          fi
+          echo "DYLIB_PATH=${DYLIB_PATH}" >> "$GITHUB_ENV"
+          echo "BUILD_RUN_ID=${RUN_ID}" >> "$GITHUB_ENV"
+          ls -lh "${DYLIB_PATH}"
+          sha256sum "${DYLIB_PATH}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(gh run view "${BUILD_RUN_ID}" -R "${GITHUB_REPOSITORY}" --json headSha --jq '.headSha')"
+          DYLIB_NAME="$(basename "${DYLIB_PATH}")"
+          echo "Target commit: ${TARGET_SHA}, asset: ${DYLIB_NAME}"
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${DYLIB_PATH}#${DYLIB_NAME}" -R "${GITHUB_REPOSITORY}" --clobber
+          elif [ -n "${CUSTOM_NOTES}" ]; then
+            gh release create "${TAG}" "${DYLIB_PATH}#${DYLIB_NAME}" \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${TARGET_SHA}" \
+              --title "${TAG}" \
+              --latest \
+              --notes "${CUSTOM_NOTES}"
+          else
+            gh release create "${TAG}" "${DYLIB_PATH}#${DYLIB_NAME}" \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${TARGET_SHA}" \
+              --title "${TAG}" \
+              --latest \
+              --generate-notes
+          fi
+          gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json url,tagName,targetCommitish,assets
