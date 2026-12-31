@@ -22,6 +22,8 @@ static const void *kDLGPlusRetryTickKey     = &kDLGPlusRetryTickKey;
 static const void *kDLGPlusOverlayKey       = &kDLGPlusOverlayKey;
 static const void *kDLGPlusImageViewKey     = &kDLGPlusImageViewKey;
 static const void *kDLGPlusMidFadeKey       = &kDLGPlusMidFadeKey;
+static const void *kDLGHomeIconHeightKey    = &kDLGHomeIconHeightKey;
+static const void *kDLGHomeIconMeasureCntKey = &kDLGHomeIconMeasureCntKey;
 static const void *kDLGLiveShiftedKey       = &kDLGLiveShiftedKey;
 static const void *kDLGLastAdjustTickKey    = &kDLGLastAdjustTickKey;
 static const void *kDLGAdjustBurstCountKey  = &kDLGAdjustBurstCountKey;
@@ -141,6 +143,8 @@ static void DLG_RemoveAdapterFromBar(UIView *bar) {
         [plusImgView removeFromSuperview];
         objc_setAssociatedObject(bar, kDLGPlusImageViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    objc_setAssociatedObject(bar, kDLGHomeIconHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(bar, kDLGHomeIconMeasureCntKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DLG_RestoreViewStates(bar);
 }
 
@@ -839,8 +843,27 @@ static NSString *DLG_LocalizedTitle(NSString *hostTitle) {
 }
 
 // Clean minimal Home icon: unified rounded pentagon silhouette (no roof overhang, no chimney) + soft doorway notch.
-static UIImage *DLG_HomeIcon(BOOL selected) {
+static UIImage *DLG_HomeIconWithHeight(BOOL selected, CGFloat targetInkH) {
+    CGFloat inkH = (targetInkH >= 11.0 && targetInkH <= 23.0) ? targetInkH : 17.5;
     CGSize size = CGSizeMake(24.0, 24.0);
+    CGFloat strokeW = MIN(1.90, MAX(1.30, round(inkH * 0.086 * 20.0) / 20.0));
+    CGFloat effInkH = selected ? MAX(10.0, inkH - 0.35) : inkH;
+    CGFloat effStroke = selected ? 0.5 : strokeW;
+    CGFloat pathH = MAX(8.0, effInkH - effStroke);
+    CGFloat pathW = MAX(8.0, effInkH * 1.04 - effStroke);
+    CGFloat cx = 12.0;
+    CGFloat cy = 12.2;
+    CGFloat halfW = pathW * 0.5;
+    CGFloat topY = cy - pathH * 0.5;
+    CGFloat botY = cy + pathH * 0.5;
+    CGFloat shoulderY = topY + pathH * 0.385;
+    CGFloat doorHalfW = pathW * 0.165;
+    CGFloat doorTopY = botY - pathH * 0.36;
+    CGFloat rPeak = pathH * 0.11;
+    CGFloat rOuter = pathH * 0.09;
+    CGFloat rFoot = pathH * 0.055;
+    CGFloat rArch = pathW * 0.145;
+
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.opaque = NO;
     fmt.scale = 0.0;
@@ -848,16 +871,16 @@ static UIImage *DLG_HomeIcon(BOOL selected) {
     UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
         (void)ctx;
         CGMutablePathRef cgPath = CGPathCreateMutable();
-        CGPathMoveToPoint(cgPath, NULL, 7.5, 6.4);
-        CGPathAddArcToPoint(cgPath, NULL, 12.0, 3.0, 21.0, 9.8, 2.0);
-        CGPathAddArcToPoint(cgPath, NULL, 21.0, 9.8, 21.0, 20.6, 1.6);
-        CGPathAddArcToPoint(cgPath, NULL, 21.0, 20.6, 15.0, 20.6, 1.6);
-        CGPathAddArcToPoint(cgPath, NULL, 15.0, 20.6, 15.0, 14.2, 1.0);
-        CGPathAddArcToPoint(cgPath, NULL, 15.0, 14.2, 9.0, 14.2, 2.6);
-        CGPathAddArcToPoint(cgPath, NULL, 9.0, 14.2, 9.0, 20.6, 2.6);
-        CGPathAddArcToPoint(cgPath, NULL, 9.0, 20.6, 3.0, 20.6, 1.0);
-        CGPathAddArcToPoint(cgPath, NULL, 3.0, 20.6, 3.0, 9.8, 1.6);
-        CGPathAddArcToPoint(cgPath, NULL, 3.0, 9.8, 12.0, 3.0, 1.6);
+        CGPathMoveToPoint(cgPath, NULL, cx - halfW * 0.5, (topY + shoulderY) * 0.5);
+        CGPathAddArcToPoint(cgPath, NULL, cx, topY, cx + halfW, shoulderY, rPeak);
+        CGPathAddArcToPoint(cgPath, NULL, cx + halfW, shoulderY, cx + halfW, botY, rOuter);
+        CGPathAddArcToPoint(cgPath, NULL, cx + halfW, botY, cx + doorHalfW, botY, rOuter);
+        CGPathAddArcToPoint(cgPath, NULL, cx + doorHalfW, botY, cx + doorHalfW, doorTopY, rFoot);
+        CGPathAddArcToPoint(cgPath, NULL, cx + doorHalfW, doorTopY, cx - doorHalfW, doorTopY, rArch);
+        CGPathAddArcToPoint(cgPath, NULL, cx - doorHalfW, doorTopY, cx - doorHalfW, botY, rArch);
+        CGPathAddArcToPoint(cgPath, NULL, cx - doorHalfW, botY, cx - halfW, botY, rFoot);
+        CGPathAddArcToPoint(cgPath, NULL, cx - halfW, botY, cx - halfW, shoulderY, rOuter);
+        CGPathAddArcToPoint(cgPath, NULL, cx - halfW, shoulderY, cx, topY, rOuter);
         CGPathCloseSubpath(cgPath);
 
         UIBezierPath *path = [UIBezierPath bezierPathWithCGPath:cgPath];
@@ -867,25 +890,25 @@ static UIImage *DLG_HomeIcon(BOOL selected) {
 
         [[UIColor blackColor] set];
         if (selected) {
-            path.lineWidth = 0.8;
+            path.lineWidth = effStroke;
             [path fill];
             [path stroke];
         } else {
-            path.lineWidth = 1.9;
+            path.lineWidth = effStroke;
             [path stroke];
         }
     }];
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
+static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected, CGFloat homeInkH) {
     NSString *name = nil;
     if ([title containsString:@"返回"]) {
         name = selected ? @"arrow.uturn.backward.circle.fill" : @"arrow.uturn.backward";
     } else if ([title containsString:@"刷新"]) {
         name = @"arrow.clockwise";
     } else if ([title containsString:@"首页"]) {
-        return DLG_HomeIcon(selected);
+        return DLG_HomeIconWithHeight(selected, homeInkH);
     } else if ([title containsString:@"朋友"]) {
         name = selected ? @"person.2.fill" : @"person.2";
     } else if ([title containsString:@"消息"]) {
@@ -905,7 +928,7 @@ static UIImage *DLG_SymbolForDouyinTabTitle(NSString *title, BOOL selected) {
     } else if ([title containsString:@"关注"]) {
         name = selected ? @"person.crop.circle.fill" : @"person.crop.circle";
     }
-    return name ? [UIImage systemImageNamed:name] : DLG_HomeIcon(selected);
+    return name ? [UIImage systemImageNamed:name] : DLG_HomeIconWithHeight(selected, homeInkH);
 }
 
 static BOOL DLG_ResolveIsLightMode(UIView *bar, double progressOverride) {
@@ -1587,6 +1610,173 @@ static void DLG_PositionPlusOverlay(UIView *bar, UITabBar *nativeBar, UIView *ho
     }
 }
 
+static CGFloat DLG_MeasureTabButtonIconInkHeight(UIView *tabBtn) {
+    if (!tabBtn) return 0.0;
+    NSMutableArray<UIView *> *imgCandidates = [NSMutableArray array];
+    NSMutableArray<UIView *> *otherCandidates = [NSMutableArray array];
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:tabBtn];
+    NSUInteger vis = 0;
+    while (q.count > 0 && vis < 40) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        vis++;
+        if (v != tabBtn) {
+            if (v.hidden || v.alpha <= 0.05) continue;
+            NSString *cls = NSStringFromClass([v class]);
+            if ([v isKindOfClass:[UILabel class]] || [cls containsString:@"Badge"]) continue;
+            CGSize sz = v.bounds.size;
+            if (sz.width >= 10.0 && sz.width <= 44.0 && sz.height >= 10.0 && sz.height <= 36.0) {
+                if ([v isKindOfClass:[UIImageView class]]) {
+                    [imgCandidates addObject:v];
+                } else {
+                    [otherCandidates addObject:v];
+                }
+            }
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+
+    NSArray<UIView *> *ordered = [imgCandidates arrayByAddingObjectsFromArray:otherCandidates];
+    for (UIView *cand in ordered) {
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.opaque = NO;
+        fmt.scale = 2.0;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:cand.bounds.size format:fmt];
+        UIImage *rendered = [r imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+            [cand.layer renderInContext:ctx.CGContext];
+        }];
+        CGRect pxRect = CGRectZero;
+        BOOL cornersOpaque = NO;
+        BOOL ok = DLG_ScanOpaqueBBox(rendered.CGImage, &pxRect, &cornersOpaque);
+        if (ok && !cornersOpaque) {
+            CGFloat inkH = pxRect.size.height / 2.0;
+            CGFloat inkW = pxRect.size.width / 2.0;
+            if (inkH >= 10.0 && inkH <= 28.0 && inkW >= 8.0) {
+                return inkH;
+            }
+        }
+    }
+    return 0.0;
+}
+
+static void DLG_SyncHomeIconSizeIfNeeded(UIView *bar, UITabBar *nativeBar, NSArray<UIView *> *buttons) {
+    if (!bar || !nativeBar || !nativeBar.window || nativeBar.hidden ||
+        nativeBar.bounds.size.width < 100.0 || buttons.count == 0 || nativeBar.items.count != buttons.count) {
+        return;
+    }
+    NSInteger adjCnt = [objc_getAssociatedObject(bar, kDLGHomeIconMeasureCntKey) integerValue];
+    if (adjCnt >= 4) return;
+
+    NSInteger homeIdx = -1;
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        if (DLG_IsPlusButton(buttons[i])) continue;
+        NSString *t = DLG_BestLabelText(buttons[i]);
+        if ([t containsString:@"首页"]) {
+            homeIdx = (NSInteger)i;
+            break;
+        }
+    }
+    if (homeIdx < 0 || homeIdx >= (NSInteger)nativeBar.items.count) return;
+
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:nativeBar];
+    NSUInteger vis = 0;
+    while (q.count > 0 && vis < 96) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        vis++;
+        if (v != nativeBar && !v.hidden && v.alpha > 0.05) {
+            NSString *cls = NSStringFromClass([v class]);
+            if ([cls containsString:@"_UITabButton"] || [cls containsString:@"_UITabBarButton"]) {
+                CGRect r = [v convertRect:v.bounds toView:nativeBar];
+                if (r.size.width > 12.0 && r.size.height > 12.0) {
+                    NSString *supCls = v.superview ? NSStringFromClass([v.superview class]) : @"";
+                    BOOL isSelectedCopy = [supCls containsString:@"SelectedContentView"];
+                    [entries addObject:@{ @"x": @(r.origin.x), @"sel": @(isSelectedCopy), @"v": v }];
+                }
+                continue;
+            }
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+    if (entries.count == 0) return;
+
+    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double ax = [a[@"x"] doubleValue];
+        double bx = [b[@"x"] doubleValue];
+        if (ax < bx) return NSOrderedAscending;
+        if (ax > bx) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableArray<NSMutableArray<NSDictionary *> *> *columns = [NSMutableArray array];
+    for (NSDictionary *e in entries) {
+        double ex = [e[@"x"] doubleValue];
+        if (columns.count == 0) {
+            [columns addObject:[NSMutableArray arrayWithObject:e]];
+        } else {
+            double refX = [columns.lastObject.firstObject[@"x"] doubleValue];
+            if (fabs(ex - refX) < 10.0) {
+                [columns.lastObject addObject:e];
+            } else {
+                [columns addObject:[NSMutableArray arrayWithObject:e]];
+            }
+        }
+    }
+    if (columns.count != buttons.count) return;
+
+    CGFloat homeMeasuredH = 0.0;
+    NSMutableArray<NSNumber *> *siblingHeights = [NSMutableArray array];
+    for (NSUInteger c = 0; c < columns.count; c++) {
+        if (DLG_IsPlusButton(buttons[c])) continue;
+        NSArray<NSDictionary *> *col = columns[c];
+        NSDictionary *chosen = col.firstObject;
+        for (NSDictionary *cand in col) {
+            if (![cand[@"sel"] boolValue]) {
+                chosen = cand;
+                break;
+            }
+        }
+        CGFloat inkH = DLG_MeasureTabButtonIconInkHeight(chosen[@"v"]);
+        if (inkH <= 0.0) {
+            for (NSDictionary *cand in col) {
+                if (cand == chosen) continue;
+                inkH = DLG_MeasureTabButtonIconInkHeight(cand[@"v"]);
+                if (inkH > 0.0) break;
+            }
+        }
+        if (inkH > 0.0) {
+            if ((NSInteger)c == homeIdx) {
+                homeMeasuredH = inkH;
+            } else {
+                [siblingHeights addObject:@(inkH)];
+            }
+        }
+    }
+
+    if (homeMeasuredH <= 0.0 || siblingHeights.count < 2) return;
+    [siblingHeights sortUsingSelector:@selector(compare:)];
+    NSUInteger mid = siblingHeights.count / 2;
+    CGFloat siblingMedianH = (siblingHeights.count % 2 == 1)
+        ? (CGFloat)[siblingHeights[mid] doubleValue]
+        : (CGFloat)(([siblingHeights[mid - 1] doubleValue] + [siblingHeights[mid] doubleValue]) * 0.5);
+
+    if (fabs(homeMeasuredH - siblingMedianH) <= 0.45) return;
+
+    NSNumber *curNum = objc_getAssociatedObject(bar, kDLGHomeIconHeightKey);
+    CGFloat curTargetH = (curNum && curNum.doubleValue >= 11.0) ? (CGFloat)curNum.doubleValue : 17.5;
+    CGFloat nextTargetH = round((curTargetH * (siblingMedianH / homeMeasuredH)) * 2.0) / 2.0;
+    nextTargetH = MIN(23.0, MAX(12.0, nextTargetH));
+    if (fabs(nextTargetH - curTargetH) < 0.4) return;
+
+    objc_setAssociatedObject(bar, kDLGHomeIconHeightKey, @(nextTargetH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(bar, kDLGHomeIconMeasureCntKey, @(adjCnt + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UITabBarItem *homeItem = nativeBar.items[(NSUInteger)homeIdx];
+    homeItem.image = DLG_HomeIconWithHeight(NO, nextTargetH);
+    homeItem.selectedImage = DLG_HomeIconWithHeight(YES, nextTargetH);
+    [nativeBar setNeedsLayout];
+}
+
 static void DLG_ApplyAdapterToBar(UIView *bar) {
     if (gInAdapterLayout) return;
     if (!bar || !bar.superview || bar.bounds.size.width <= 40.0 || bar.bounds.size.height <= 20.0) {
@@ -1709,7 +1899,10 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         NSInteger syncedBtnIdx = DLG_MappedButtonIndexForTBC(tbc, buttons);
 
         BOOL isLightNow = DLG_ResolveIsLightMode(bar, -1.0);
+        NSNumber *savedHomeHNum = objc_getAssociatedObject(bar, kDLGHomeIconHeightKey);
+        CGFloat homeInkH = (savedHomeHNum && savedHomeHNum.doubleValue >= 11.0) ? (CGFloat)savedHomeHNum.doubleValue : 17.5;
         if (nativeBar.items.count != buttons.count) {
+            objc_setAssociatedObject(bar, kDLGHomeIconMeasureCntKey, @0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             NSMutableArray<UITabBarItem *> *items = [NSMutableArray arrayWithCapacity:buttons.count];
             for (NSUInteger i = 0; i < buttons.count; i++) {
                 UIView *btn = buttons[i];
@@ -1727,8 +1920,8 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 } else {
                     NSString *title = DLG_BestLabelText(btn) ?: @"";
                     item = [[UITabBarItem alloc] initWithTitle:DLG_LocalizedTitle(title)
-                                                         image:DLG_SymbolForDouyinTabTitle(title, NO)
-                                                 selectedImage:DLG_SymbolForDouyinTabTitle(title, YES)];
+                                                         image:DLG_SymbolForDouyinTabTitle(title, NO, homeInkH)
+                                                 selectedImage:DLG_SymbolForDouyinTabTitle(title, YES, homeInkH)];
                     item.badgeColor = badgeRed;
                     item.badgeValue = DLG_ReadBadgeValue(btn);
                 }
@@ -1748,6 +1941,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
                 [nativeBar layoutIfNeeded];
             }
             DLG_PositionPlusOverlay(bar, nativeBar, hostContainer, targetFrame, buttons, delegate, isOnRoot);
+            DLG_SyncHomeIconSizeIfNeeded(bar, nativeBar, buttons);
             return;
         }
 
@@ -1788,8 +1982,8 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
             NSString *locTitle = title.length ? DLG_LocalizedTitle(title) : nil;
             if (locTitle.length > 0 && ![item.title isEqualToString:locTitle]) {
                 item.title = locTitle;
-                item.image = DLG_SymbolForDouyinTabTitle(title, NO);
-                item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES);
+                item.image = DLG_SymbolForDouyinTabTitle(title, NO, homeInkH);
+                item.selectedImage = DLG_SymbolForDouyinTabTitle(title, YES, homeInkH);
             }
             if (![item.badgeColor isEqual:badgeRed]) {
                 item.badgeColor = badgeRed;
@@ -1801,6 +1995,7 @@ static void DLG_ApplyAdapterToBar(UIView *bar) {
         }
 
         DLG_PositionPlusOverlay(bar, nativeBar, hostContainer, targetFrame, buttons, delegate, isOnRoot);
+        DLG_SyncHomeIconSizeIfNeeded(bar, nativeBar, buttons);
 
         // 仅当宿主 tbc.selectedIndex 相对上次观测值真正变化时才反向同步，避免把用户刚点击的 Tab 错误拉回 index 0
         if (tbc) {
