@@ -28,6 +28,14 @@ static const void *kDLGLiveShiftedKey       = &kDLGLiveShiftedKey;
 static const void *kDLGLastAdjustTickKey    = &kDLGLastAdjustTickKey;
 static const void *kDLGAdjustBurstCountKey  = &kDLGAdjustBurstCountKey;
 static const void *kDLGProgressCleanSchedKey = &kDLGProgressCleanSchedKey;
+static const void *kDLGDCAdjustTickKey       = &kDLGDCAdjustTickKey;
+static const void *kDLGDCAdjustBurstKey      = &kDLGDCAdjustBurstKey;
+static const void *kDLGDCLastTargetHKey      = &kDLGDCLastTargetHKey;
+static const void *kDLGDCOrigInsetKey        = &kDLGDCOrigInsetKey;
+static const void *kDLGDCLockedSizeKey       = &kDLGDCLockedSizeKey;
+static const void *kDLGFeedTVCAdjustTickKey  = &kDLGFeedTVCAdjustTickKey;
+static const void *kDLGFeedTVCAdjustBurstKey = &kDLGFeedTVCAdjustBurstKey;
+static const void *kDLGFeedTVCLockedSizeKey  = &kDLGFeedTVCLockedSizeKey;
 
 static void (*gOrigLayoutSubviews)(UIView *, SEL) = NULL;
 static void (*gOrigBarSetHidden)(UIView *, SEL, BOOL) = NULL;
@@ -59,7 +67,10 @@ static void (*gOrigLiveStreamViewLayout)(UIView *, SEL) = NULL;
 static void (*gOrigMallViewDidLayout)(UIViewController *, SEL) = NULL;
 static BOOL gInAdapterLayout = NO;
 static BOOL gInInteractionLayout = NO;
+static BOOL gInFeedTVCLayout = NO;
+static BOOL gInDCFeedLayout = NO;
 static BOOL gInLiveShift = NO;
+static BOOL gInMallLayout = NO;
 
 static BOOL DLG_IsEnabled(void) {
     id val = [[NSUserDefaults standardUserDefaults] objectForKey:DLGConfigEnabledKey];
@@ -189,9 +200,52 @@ static BOOL DLG_ColorIsDark(UIColor *color) {
 static BOOL DLG_HasNonIdentityTransform(UIView *view) {
     UIView *cur = view;
     NSUInteger steps = 0;
-    while (cur && steps < 5) {
+    while (cur && steps < 14) {
         if (!CGAffineTransformIsIdentity(cur.transform)) return YES;
+        if (!CATransform3DIsIdentity(cur.layer.transform)) return YES;
+        NSArray<NSString *> *animKeys = cur.layer.animationKeys;
+        if (animKeys.count > 0) {
+            CALayer *pres = cur.layer.presentationLayer;
+            if (pres && !CATransform3DIsIdentity(pres.transform)) return YES;
+            for (NSString *key in animKeys) {
+                if ([key rangeOfString:@"transform" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [key rangeOfString:@"scale" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    return YES;
+                }
+            }
+        }
         cur = cur.superview;
+        steps++;
+    }
+    return NO;
+}
+
+static BOOL DLG_IsVCInTransition(UIViewController *vc) {
+    UIViewController *cur = vc;
+    NSUInteger steps = 0;
+    SEL transSel = NSSelectorFromString(@"isViewTransitionInProgress");
+    while (cur && steps < 10) {
+        if (cur.transitionCoordinator != nil) return YES;
+        if (cur.isBeingPresented || cur.isBeingDismissed) return YES;
+        if ([cur respondsToSelector:transSel]) {
+            if (((BOOL (*)(id, SEL))objc_msgSend)(cur, transSel)) {
+                return YES;
+            }
+        }
+        cur = cur.parentViewController;
+        steps++;
+    }
+    return NO;
+}
+
+static BOOL DLG_IsResponderVCInTransition(UIView *view) {
+    UIResponder *r = view;
+    NSUInteger steps = 0;
+    while (r && steps < 8) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            return DLG_IsVCInTransition((UIViewController *)r);
+        }
+        r = r.nextResponder;
         steps++;
     }
     return NO;
@@ -2142,12 +2196,24 @@ static BOOL DLG_ShouldExtendFeedFrame(CGRect frame, UIView *superview) {
     return (diff >= 45.0 && diff <= 105.0);
 }
 
+static BOOL DLG_IsViewLockedForSize(UIView *view, const void *key, CGSize sz) {
+    if (!view || !key) return NO;
+    NSValue *lockedVal = objc_getAssociatedObject(view, key);
+    if (!lockedVal) return NO;
+    CGSize lockedSz = [lockedVal CGSizeValue];
+    return (fabs(lockedSz.width - sz.width) <= 1.0 && fabs(lockedSz.height - sz.height) <= 1.0);
+}
+
 static void hook_feedSetFrame(UIView *self, SEL _cmd, CGRect frame) {
     CGRect target = frame;
-    if (!DLG_HasNonIdentityTransform(self) && DLG_ShouldExtendFeedFrame(target, self.superview)) {
-        CGFloat diff = self.superview.bounds.size.height - target.size.height;
+    UIView *sup = self.superview;
+    if (!DLG_HasNonIdentityTransform(self) &&
+        !DLG_IsResponderVCInTransition(self) &&
+        (!sup || !DLG_IsViewLockedForSize(sup, kDLGFeedTVCLockedSizeKey, sup.bounds.size)) &&
+        DLG_ShouldExtendFeedFrame(target, sup)) {
+        CGFloat diff = sup.bounds.size.height - target.size.height;
         objc_setAssociatedObject(self, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        target.size.height = self.superview.bounds.size.height;
+        target.size.height = sup.bounds.size.height;
     }
     if (gOrigFeedSetFrame) {
         gOrigFeedSetFrame(self, _cmd, target);
@@ -2199,42 +2265,87 @@ static void DLG_ExtendFeedCellIfNeeded(UITableViewCell *cell, CGFloat targetH) {
 }
 
 static void hook_feedTVCViewDidLayout(UIViewController *self, SEL _cmd) {
-    if (gOrigFeedTVCViewDidLayout) {
-        gOrigFeedTVCViewDidLayout(self, _cmd);
+    if (gInFeedTVCLayout) {
+        if (gOrigFeedTVCViewDidLayout) {
+            gOrigFeedTVCViewDidLayout(self, _cmd);
+        }
+        return;
     }
-    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
-    Class feedCls = NSClassFromString(@"AWEFeedTableView");
-    if (!feedCls) return;
-    for (UIView *sub in self.view.subviews) {
-        if (![sub isKindOfClass:feedCls] || DLG_HasNonIdentityTransform(sub)) continue;
-        if (DLG_ShouldExtendFeedFrame(sub.frame, self.view)) {
-            CGRect f = sub.frame;
-            CGFloat diff = self.view.bounds.size.height - f.size.height;
-            objc_setAssociatedObject(sub, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            f.size.height = self.view.bounds.size.height;
-            sub.frame = f;
+    gInFeedTVCLayout = YES;
+    @try {
+        if (gOrigFeedTVCViewDidLayout) {
+            gOrigFeedTVCViewDidLayout(self, _cmd);
         }
-        UITableView *tv = (UITableView *)sub;
-        CGFloat th = tv.bounds.size.height;
-        if (th < 700.0) continue;
-        if (tv.separatorStyle != UITableViewCellSeparatorStyleNone) {
-            tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+        if (!DLG_IsEnabled() || !self.view || DLG_IsVCInTransition(self) ||
+            DLG_HasNonIdentityTransform(self.view)) {
+            return;
         }
-        if (tv.rowHeight > 0.0 && (th - tv.rowHeight) >= 45.0 && (th - tv.rowHeight) <= 105.0) {
-            tv.rowHeight = th;
+        CGSize viewSize = self.view.bounds.size;
+        if (viewSize.height < 700.0 || viewSize.width < 300.0) return;
+
+        if (DLG_IsViewLockedForSize(self.view, kDLGFeedTVCLockedSizeKey, viewSize)) {
+            return;
         }
-        for (UITableViewCell *cell in tv.visibleCells) {
-            DLG_ExtendFeedCellIfNeeded(cell, th);
+        if (objc_getAssociatedObject(self.view, kDLGFeedTVCLockedSizeKey)) {
+            objc_setAssociatedObject(self.view, kDLGFeedTVCLockedSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self.view, kDLGFeedTVCAdjustBurstKey, @0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+
+        Class feedCls = NSClassFromString(@"AWEFeedTableView");
+        if (!feedCls) return;
+        for (UIView *sub in self.view.subviews) {
+            if (![sub isKindOfClass:feedCls] || DLG_HasNonIdentityTransform(sub)) continue;
+            BOOL frameNeedsExtend = DLG_ShouldExtendFeedFrame(sub.frame, self.view);
+            UITableView *tv = (UITableView *)sub;
+            CGFloat checkH = frameNeedsExtend ? viewSize.height : tv.bounds.size.height;
+            BOOL rowNeedsAdjust = (checkH >= 700.0 && tv.rowHeight > 0.0 &&
+                                   (checkH - tv.rowHeight) >= 45.0 && (checkH - tv.rowHeight) <= 105.0);
+            if (frameNeedsExtend || rowNeedsAdjust) {
+                NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                NSNumber *lastTick = objc_getAssociatedObject(self.view, kDLGFeedTVCAdjustTickKey);
+                NSNumber *burst = objc_getAssociatedObject(self.view, kDLGFeedTVCAdjustBurstKey);
+                NSInteger cnt = (lastTick && now - lastTick.doubleValue < 0.8) ? ([burst integerValue] + 1) : 1;
+                objc_setAssociatedObject(self.view, kDLGFeedTVCAdjustTickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(self.view, kDLGFeedTVCAdjustBurstKey, @(cnt), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (cnt > 6) {
+                    objc_setAssociatedObject(self.view, kDLGFeedTVCLockedSizeKey,
+                                             [NSValue valueWithCGSize:viewSize],
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    return;
+                }
+            }
+            if (frameNeedsExtend) {
+                CGRect f = sub.frame;
+                CGFloat diff = viewSize.height - f.size.height;
+                objc_setAssociatedObject(sub, kDLGFeedExtendedDeltaKey, @(diff), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                f.size.height = viewSize.height;
+                sub.frame = f;
+            }
+            CGFloat th = tv.bounds.size.height;
+            if (th < 700.0) continue;
+            if (tv.separatorStyle != UITableViewCellSeparatorStyleNone) {
+                tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+            }
+            if (tv.rowHeight > 0.0 && (th - tv.rowHeight) >= 45.0 && (th - tv.rowHeight) <= 105.0) {
+                tv.rowHeight = th;
+            }
+            for (UITableViewCell *cell in tv.visibleCells) {
+                DLG_ExtendFeedCellIfNeeded(cell, th);
+            }
+        }
+    } @finally {
+        gInFeedTVCLayout = NO;
     }
 }
 
 static void hook_feedWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell, NSIndexPath *indexPath) {
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
-    if (DLG_IsEnabled() && feedCls && tableView && cell &&
-        [tableView isKindOfClass:feedCls] &&
-        !DLG_HasNonIdentityTransform(tableView) &&
-        !DLG_HasNonIdentityTransform(cell)) {
+    BOOL canAdjust = (DLG_IsEnabled() && feedCls && tableView && cell &&
+                      [tableView isKindOfClass:feedCls] &&
+                      !DLG_IsResponderVCInTransition(tableView) &&
+                      !DLG_HasNonIdentityTransform(tableView) &&
+                      !DLG_HasNonIdentityTransform(cell));
+    if (canAdjust) {
         if (tableView.separatorStyle != UITableViewCellSeparatorStyleNone) {
             tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         }
@@ -2248,6 +2359,7 @@ static void hook_feedWillDisplayCell(id self, SEL _cmd, UITableView *tableView, 
     }
     if (DLG_IsEnabled() && feedCls && tableView && cell &&
         [tableView isKindOfClass:feedCls] &&
+        !DLG_IsResponderVCInTransition(tableView) &&
         !DLG_HasNonIdentityTransform(tableView) &&
         !DLG_HasNonIdentityTransform(cell) &&
         tableView.bounds.size.height >= 700.0) {
@@ -2257,7 +2369,10 @@ static void hook_feedWillDisplayCell(id self, SEL _cmd, UITableView *tableView, 
 
 static CGFloat hook_feedHeightForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
     CGFloat h = gOrigFeedHeightForRow ? gOrigFeedHeightForRow(self, _cmd, tableView, indexPath) : 0.0;
-    if (!DLG_IsEnabled() || !tableView || DLG_HasNonIdentityTransform(tableView)) return h;
+    if (!DLG_IsEnabled() || !tableView || DLG_IsResponderVCInTransition(tableView) ||
+        DLG_HasNonIdentityTransform(tableView)) {
+        return h;
+    }
     Class feedCls = NSClassFromString(@"AWEFeedTableView");
     if (feedCls && [tableView isKindOfClass:feedCls]) {
         CGFloat th = tableView.bounds.size.height;
@@ -2458,14 +2573,15 @@ static void DLG_SoftenProgressTrackInView(UIView *root) {
 }
 
 static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig)(UIViewController *, SEL), BOOL softenProgress) {
-    if (vc.additionalSafeAreaInsets.bottom > 0.5) {
+    if (DLG_IsEnabled() && !gInInteractionLayout && !DLG_IsVCInTransition(vc) &&
+        vc.additionalSafeAreaInsets.bottom > 0.5) {
         UIEdgeInsets cur = vc.additionalSafeAreaInsets;
         cur.bottom = 0.0;
         vc.additionalSafeAreaInsets = cur;
     }
 
     BOOL shouldManage = (DLG_IsEnabled() && !gInInteractionLayout && vc.view && vc.view.superview &&
-                         !DLG_HasNonIdentityTransform(vc.view));
+                         !DLG_IsVCInTransition(vc) && !DLG_HasNonIdentityTransform(vc.view));
     CGFloat targetH = 0.0;
     if (shouldManage) {
         CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
@@ -2498,7 +2614,8 @@ static void DLG_RunOverlayLayoutHook(UIViewController *vc, SEL _cmd, void (*orig
         }
     }
 
-    if (shouldManage && targetH > 0.0 && !DLG_HasNonIdentityTransform(vc.view) && vc.view.superview) {
+    if (shouldManage && targetH > 0.0 && !DLG_IsVCInTransition(vc) &&
+        !DLG_HasNonIdentityTransform(vc.view) && vc.view.superview) {
         CGFloat sw = vc.view.superview.bounds.size.width;
         CGRect f = vc.view.frame;
         if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0 && f.size.height > targetH + 1.0) {
@@ -2520,30 +2637,93 @@ static void hook_interactionViewDidLayout(UIViewController *self, SEL _cmd) {
 }
 
 static void hook_dcFeedViewDidLayout(UIViewController *self, SEL _cmd) {
-    if (gOrigDCFeedViewDidLayout) {
-        gOrigDCFeedViewDidLayout(self, _cmd);
+    if (gInDCFeedLayout) {
+        if (gOrigDCFeedViewDidLayout) {
+            gOrigDCFeedViewDidLayout(self, _cmd);
+        }
+        return;
     }
-    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
-    CGFloat sh = self.view.bounds.size.height;
-    CGFloat sw = self.view.bounds.size.width;
-    if (sh < 700.0 || sw < 300.0) return;
+    gInDCFeedLayout = YES;
+    @try {
+        if (gOrigDCFeedViewDidLayout) {
+            gOrigDCFeedViewDidLayout(self, _cmd);
+        }
+        if (!DLG_IsEnabled() || !self.view || !self.view.window ||
+            DLG_IsVCInTransition(self) || DLG_HasNonIdentityTransform(self.view)) {
+            return;
+        }
+        CGSize viewSize = self.view.bounds.size;
+        CGFloat sh = viewSize.height;
+        CGFloat sw = viewSize.width;
+        if (sh < 700.0 || sw < 300.0) return;
 
-    for (UIView *sub in self.view.subviews) {
-        if (![sub isKindOfClass:[UICollectionView class]] || !CGAffineTransformIsIdentity(sub.transform)) continue;
-        UICollectionView *cv = (UICollectionView *)sub;
-        CGRect f = cv.frame;
-        if (fabs(f.size.width - sw) > 2.0) continue;
-        CGFloat endY = f.origin.y + f.size.height;
-        CGFloat diff = sh - endY;
-        if (diff >= 45.0 && diff <= 105.0) {
-            f.size.height = sh - f.origin.y;
-            cv.frame = f;
-            UIEdgeInsets inset = cv.contentInset;
-            if (inset.bottom < diff) {
-                inset.bottom = diff;
-                cv.contentInset = inset;
+        for (UIView *sub in self.view.subviews) {
+            if (![sub isKindOfClass:[UICollectionView class]] || DLG_HasNonIdentityTransform(sub)) {
+                continue;
+            }
+            UICollectionView *cv = (UICollectionView *)sub;
+            NSValue *lockedSizeVal = objc_getAssociatedObject(cv, kDLGDCLockedSizeKey);
+            if (lockedSizeVal) {
+                CGSize lockedSz = [lockedSizeVal CGSizeValue];
+                if (fabs(lockedSz.width - sw) <= 1.0 && fabs(lockedSz.height - sh) <= 1.0) {
+                    continue;
+                }
+                objc_setAssociatedObject(cv, kDLGDCLockedSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cv, kDLGDCAdjustBurstKey, @0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cv, kDLGDCLastTargetHKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cv, kDLGDCOrigInsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+
+            CGRect f = cv.frame;
+            if (fabs(f.size.width - sw) > 2.0) continue;
+            CGFloat endY = f.origin.y + f.size.height;
+            CGFloat diff = sh - endY;
+            if (diff >= 45.0 && diff <= 105.0) {
+                CGFloat targetH = sh - f.origin.y;
+                NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                NSNumber *lastTick = objc_getAssociatedObject(cv, kDLGDCAdjustTickKey);
+                NSNumber *burst = objc_getAssociatedObject(cv, kDLGDCAdjustBurstKey);
+                NSNumber *prevTargetH = objc_getAssociatedObject(cv, kDLGDCLastTargetHKey);
+
+                NSInteger cnt = 1;
+                if (lastTick && (now - lastTick.doubleValue) < 1.5 &&
+                    prevTargetH && fabs(prevTargetH.doubleValue - targetH) <= 2.0) {
+                    cnt = [burst integerValue] + 1;
+                }
+                objc_setAssociatedObject(cv, kDLGDCAdjustTickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cv, kDLGDCAdjustBurstKey, @(cnt), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cv, kDLGDCLastTargetHKey, @(targetH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+                if (cnt > 2) {
+                    objc_setAssociatedObject(cv, kDLGDCLockedSizeKey,
+                                             [NSValue valueWithCGSize:viewSize],
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    NSNumber *origInsetNum = objc_getAssociatedObject(cv, kDLGDCOrigInsetKey);
+                    if (origInsetNum) {
+                        UIEdgeInsets curInset = cv.contentInset;
+                        CGFloat origBottom = (CGFloat)origInsetNum.doubleValue;
+                        if (fabs(curInset.bottom - origBottom) > 0.5) {
+                            curInset.bottom = origBottom;
+                            cv.contentInset = curInset;
+                        }
+                    }
+                    continue;
+                }
+
+                f.size.height = targetH;
+                cv.frame = f;
+                UIEdgeInsets inset = cv.contentInset;
+                if (inset.bottom < diff - 0.5) {
+                    if (!objc_getAssociatedObject(cv, kDLGDCOrigInsetKey)) {
+                        objc_setAssociatedObject(cv, kDLGDCOrigInsetKey, @(inset.bottom), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
+                    inset.bottom = diff;
+                    cv.contentInset = inset;
+                }
             }
         }
+    } @finally {
+        gInDCFeedLayout = NO;
     }
 }
 
@@ -2702,7 +2882,7 @@ static void DLG_ApplyLivePreStreamShift(UIViewController *vc) {
             DLG_ResetTransformSubtree(vc.view, 0);
             return;
         }
-        if (DLG_HasNonIdentityTransform(vc.view)) {
+        if (DLG_IsVCInTransition(vc) || DLG_HasNonIdentityTransform(vc.view)) {
             return;
         }
         CGFloat delta = DLG_AncestorExtendedFeedDelta(vc.view);
@@ -2799,35 +2979,49 @@ static void hook_liveStreamViewLayout(UIView *self, SEL _cmd) {
 }
 
 static void hook_mallViewDidLayout(UIViewController *self, SEL _cmd) {
-    if (gOrigMallViewDidLayout) {
-        gOrigMallViewDidLayout(self, _cmd);
+    if (gInMallLayout) {
+        if (gOrigMallViewDidLayout) {
+            gOrigMallViewDidLayout(self, _cmd);
+        }
+        return;
     }
-    if (!DLG_IsEnabled() || !self.view || DLG_HasNonIdentityTransform(self.view)) return;
-    if (self.additionalSafeAreaInsets.bottom > 0.5) {
-        UIEdgeInsets cur = self.additionalSafeAreaInsets;
-        cur.bottom = 0.0;
-        self.additionalSafeAreaInsets = cur;
-    }
-    if (![self.view.backgroundColor isEqual:[UIColor whiteColor]]) {
-        self.view.backgroundColor = [UIColor whiteColor];
-    }
-    if (self.view.layer.backgroundColor != NULL) {
-        self.view.layer.backgroundColor = [UIColor whiteColor].CGColor;
-    }
-    CGFloat sh = self.view.bounds.size.height;
-    CGFloat sw = self.view.bounds.size.width;
-    if (sh >= 700.0 && sw >= 300.0) {
-        for (UIView *sub in self.view.subviews) {
-            if (!CGAffineTransformIsIdentity(sub.transform)) continue;
-            CGRect f = sub.frame;
-            if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0) {
-                CGFloat diff = sh - f.size.height;
-                if (diff >= 45.0 && diff <= 105.0) {
-                    f.size.height = sh;
-                    sub.frame = f;
+    gInMallLayout = YES;
+    @try {
+        if (gOrigMallViewDidLayout) {
+            gOrigMallViewDidLayout(self, _cmd);
+        }
+        if (!DLG_IsEnabled() || !self.view || DLG_IsVCInTransition(self) ||
+            DLG_HasNonIdentityTransform(self.view)) {
+            return;
+        }
+        if (self.additionalSafeAreaInsets.bottom > 0.5) {
+            UIEdgeInsets cur = self.additionalSafeAreaInsets;
+            cur.bottom = 0.0;
+            self.additionalSafeAreaInsets = cur;
+        }
+        if (![self.view.backgroundColor isEqual:[UIColor whiteColor]]) {
+            self.view.backgroundColor = [UIColor whiteColor];
+        }
+        if (self.view.layer.backgroundColor != NULL) {
+            self.view.layer.backgroundColor = [UIColor whiteColor].CGColor;
+        }
+        CGFloat sh = self.view.bounds.size.height;
+        CGFloat sw = self.view.bounds.size.width;
+        if (sh >= 700.0 && sw >= 300.0) {
+            for (UIView *sub in self.view.subviews) {
+                if (!CGAffineTransformIsIdentity(sub.transform)) continue;
+                CGRect f = sub.frame;
+                if (fabs(f.origin.y) <= 1.0 && fabs(f.size.width - sw) <= 2.0) {
+                    CGFloat diff = sh - f.size.height;
+                    if (diff >= 45.0 && diff <= 105.0) {
+                        f.size.height = sh;
+                        sub.frame = f;
+                    }
                 }
             }
         }
+    } @finally {
+        gInMallLayout = NO;
     }
 }
 
